@@ -811,6 +811,98 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { object: 'list', data });
     }
 
+    if (req.method === 'POST' && pathname === '/api/chat/finalize-workers') {
+      const b = await readJsonBody(req);
+      const cardIds = Array.isArray(b.cardIds) ? b.cardIds : [];
+      const matched = cardIds.map(id => cards.find(c => c.id === id)).filter(Boolean);
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      const sendEv = (event, data) => {
+        if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      try {
+        const target = await resolveTarget(b.model || 'workbench-auto', false);
+        const reports = matched.map(c => {
+          const cleanLogs = (c.logs || [])
+            .map(l => l.text || '')
+            .filter(t => t && !/^\s*\[think\]/i.test(t) && !/^\s*\[main|dell|laptop\s+:/i.test(t))
+            .slice(-16)
+            .join('\n');
+          return [
+            `### Node: ${String(c.node || 'auto').toUpperCase()} — ${c.title}`,
+            `- Card ID: ${c.id}`,
+            `- Status: ${c.status} (exit ${c.exitCode ?? 'n/a'}, ${c.durationSec ?? '?'}s)`,
+            `- Files: ${(c.files || []).join(', ') || 'unspecified'}`,
+            c.failureReason ? `- Failure Reason: ${c.failureReason}` : (c.summary ? `- Summary: ${c.summary}` : ''),
+            `- Recent Worker Output:\n${cleanLogs.slice(-1800) || '(no output)'}`,
+          ].filter(Boolean).join('\n');
+        }).join('\n\n');
+
+        const sys = [
+          'You are Distragent, the lead orchestrator of a 3-GPU local cluster.',
+          'All delegated worker nodes have now finished running.',
+          'Write a crisp, deterministic final wrap-up report for the user:',
+          '1. Summarize concretely what each GPU node (Main, Dell, Laptop) changed or verified based on its actual worker output.',
+          '2. Clearly flag any node that failed or hit a warning with its exact reason.',
+          '3. Conclude with a clear next step (e.g. how to test or what to do next). Be concise and factual.',
+        ].join('\n');
+
+        const userMsg = `Original user goal:\n${b.originalPrompt || '(see delegated tasks)'}\n\nCompleted GPU Worker Reports:\n\n${reports}`;
+
+        sendEv('meta', { node: target.id, model: target.model });
+        const upstreamRes = await fetch(`http://${target.host}:${target.port}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: target.model,
+            stream: true,
+            temperature: 0.25,
+            max_tokens: 1200,
+            chat_template_kwargs: { enable_thinking: false },
+            messages: [
+              { role: 'system', content: sys },
+              { role: 'user', content: userMsg },
+            ],
+          }),
+        });
+        if (!upstreamRes.ok) throw new Error(`GPU ${target.id} HTTP ${upstreamRes.status}`);
+
+        const reader = upstreamRes.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (raw === '[DONE]') continue;
+            try {
+              const j = JSON.parse(raw);
+              const d = j.choices?.[0]?.delta;
+              if (d?.content) sendEv('content', { delta: d.content });
+            } catch {}
+          }
+        }
+        sendEv('done', { node: target.id });
+      } catch (err) {
+        sendEv('error', { error: err.message });
+      } finally {
+        if (!res.writableEnded) res.end();
+      }
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/api/chat/stream') {
       const body = await readJsonBody(req);
       return await handleAgentChatStream(req, res, body, {

@@ -46,7 +46,7 @@ function describeActiveWork(m) {
 }
 
 function WorkingStatusBar({ message, activeWorkers = [], onStopAll }) {
-  const isWorking = !!(message?.inProgress || activeWorkers.length > 0);
+  const isWorking = !!(message?.inProgress || message?.finalizing || activeWorkers.length > 0);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!isWorking) return;
@@ -57,7 +57,9 @@ function WorkingStatusBar({ message, activeWorkers = [], onStopAll }) {
   if (!isWorking) return null;
   const elapsed = Math.max(0, now - (message.startedAt || now));
   let label;
-  if (!message.inProgress && activeWorkers.length > 0) {
+  if (message?.finalizing) {
+    label = 'Summarizing results from all GPU nodes';
+  } else if (!message.inProgress && activeWorkers.length > 0) {
     const nodeNames = [...new Set(activeWorkers.flatMap((c) => c.nodes || [c.node || 'GPU']))]
       .map((n) => String(n).toUpperCase())
       .join(', ');
@@ -397,6 +399,7 @@ export default function ChatView({
   const ttsAudioRef = useRef(null);
   const chatRef = useRef(chat);
   const streamingRef = useRef(false);
+  const finalizedMsgsRef = useRef(new Set());
 
   const messages = chat?.messages || [];
   useEffect(() => { chatRef.current = chat; }, [chat]);
@@ -446,6 +449,106 @@ export default function ChatView({
     messages.flatMap((m) => (m.toolCalls || []).map((tc) => tc.cardId).filter(Boolean))
   );
   const chatActiveWorkers = cards.filter((c) => c.status === 'running' && chatLinkedCardIds.has(c.id));
+
+  // Automatically generate a deterministic final summary in Chat the moment ALL delegated GPU workers for a message finish
+  useEffect(() => {
+    const curChat = chatRef.current;
+    if (!curChat?.messages?.length || streamingRef.current) return;
+
+    for (let i = curChat.messages.length - 1; i >= 0; i--) {
+      const m = curChat.messages[i];
+      if (m.role !== 'assistant' || m.inProgress || m.workersFinalized || finalizedMsgsRef.current.has(m.id)) continue;
+      const cIds = [...new Set((m.toolCalls || []).map((tc) => tc.cardId).filter(Boolean))];
+      if (cIds.length === 0) continue;
+      const linked = cIds.map((id) => cards.find((c) => c.id === id)).filter(Boolean);
+      if (linked.length === 0) continue;
+      const stillRunning = linked.some((c) => c.status === 'running' || c.status === 'idle');
+      if (stillRunning) continue;
+      const allCancelled = linked.every((c) => c.status === 'cancelled');
+      if (allCancelled) {
+        finalizedMsgsRef.current.add(m.id);
+        const updatedMsgs = curChat.messages.map((x) => (x.id === m.id ? { ...x, workersFinalized: true } : x));
+        const nextChat = { ...curChat, messages: updatedMsgs };
+        chatRef.current = nextChat;
+        onUpdateChat(nextChat, true);
+        continue;
+      }
+
+      // Only auto-finalize recent active runs (started within the last 30 minutes) so old history chats don't re-trigger
+      if (m.startedAt && (Date.now() - m.startedAt) > 30 * 60 * 1000) {
+        finalizedMsgsRef.current.add(m.id);
+        continue;
+      }
+
+      finalizedMsgsRef.current.add(m.id);
+      const prevUser = [...curChat.messages.slice(0, i)].reverse().find((x) => x.role === 'user');
+      const originalPrompt = prevUser?.content || '';
+
+      (async () => {
+        const updateMsg = (patch, persist = false) => {
+          const latest = chatRef.current || curChat;
+          const nextMsgs = latest.messages.map((x) => (x.id === m.id ? { ...x, ...patch } : x));
+          const nextChat = { ...latest, messages: nextMsgs };
+          chatRef.current = nextChat;
+          onUpdateChat(nextChat, persist);
+        };
+
+        updateMsg({ workersFinalized: true, finalizing: true }, false);
+        let finalReport = '';
+        try {
+          const res = await fetch('/api/chat/finalize-workers', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chatId: curChat.id,
+              messageId: m.id,
+              cardIds: cIds,
+              model,
+              cwd: activeProject?.path,
+              originalPrompt,
+            }),
+          });
+          if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = '';
+          let curEv = 'message';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let nl;
+            while ((nl = buf.indexOf('\n')) !== -1) {
+              const line = buf.slice(0, nl).replace(/\r$/, '');
+              buf = buf.slice(nl + 1);
+              if (line === '') { curEv = 'message'; continue; }
+              if (line.startsWith('event:')) { curEv = line.slice(6).trim(); continue; }
+              if (!line.startsWith('data:')) continue;
+              let j;
+              try { j = JSON.parse(line.slice(5).trim()); } catch { continue; }
+              if (curEv === 'content' && j.delta) {
+                finalReport += j.delta;
+                updateMsg({ finalReport, finalizing: true }, false);
+              }
+            }
+          }
+          const finalElapsed = m.startedAt ? (Date.now() - m.startedAt) : (m.elapsedMs || 0);
+          updateMsg({ finalReport: finalReport.trim(), finalizing: false, workersFinalized: true, elapsedMs: finalElapsed }, true);
+          if (personalization?.autoSpeakInChat && finalReport.trim()) {
+            speakMessage(m.id, finalReport.trim());
+          }
+        } catch (err) {
+          updateMsg({
+            finalReport: `**Final Summary:** All ${linked.length} GPU worker(s) finished (${linked.filter(c => c.status === 'done').length} succeeded, ${linked.filter(c => c.status === 'failed').length} failed).`,
+            finalizing: false,
+            workersFinalized: true,
+          }, true);
+        }
+      })();
+      break;
+    }
+  }, [cards, chat?.id]);
 
   async function stopCard(cardId) {
     try {
@@ -1158,6 +1261,28 @@ export default function ChatView({
                         </div>
                       )}
 
+                      {m.finalReport && (
+                        <div className="mt-3 pt-3 border-t border-white/[0.08] prose-owui text-[14.5px] text-[#e5e5e5]">
+                          <ReactMarkdown
+                            remarkPlugins={[remarkGfm]}
+                            components={{
+                              code({ inline, className, children, ...props }) {
+                                if (inline || !String(children).includes('\n')) {
+                                  return (
+                                    <code className="px-1.5 py-0.5 rounded-md bg-white/[0.08] text-[13px] text-[#f3f4f6]" {...props}>
+                                      {children}
+                                    </code>
+                                  );
+                                }
+                                return <CodeBlock className={className}>{children}</CodeBlock>;
+                              },
+                            }}
+                          >
+                            {m.finalReport}
+                          </ReactMarkdown>
+                        </div>
+                      )}
+
                       {(() => {
                         const linkedCards = (m.toolCalls || [])
                           .map((tc) => (tc.cardId ? cards.find((c) => c.id === tc.cardId) : null))
@@ -1182,11 +1307,11 @@ export default function ChatView({
                               onStopAll={() => stopAllActive(activeWorkers)}
                             />
 
-                            {!m.inProgress && activeWorkers.length === 0 && (m.content || m.toolCalls?.length > 0) && (
+                            {!m.inProgress && !m.finalizing && activeWorkers.length === 0 && (m.content || m.finalReport || m.toolCalls?.length > 0) && (
                               <div className="flex items-center gap-2 mt-2 text-[11px] text-[#7a7a7a]">
-                                {m.content && (
+                                {(m.finalReport || m.content) && (
                                   <button
-                                    onClick={() => speakMessage(m.id, m.content)}
+                                    onClick={() => speakMessage(m.id, m.finalReport || m.content)}
                                     title="Read aloud with local neural voice"
                                     className={`p-1.5 rounded-lg hover:bg-white/[0.07] transition cursor-pointer ${
                                       speakingMsgId === m.id ? 'text-emerald-400' : 'text-[#7a7a7a] hover:text-white'
