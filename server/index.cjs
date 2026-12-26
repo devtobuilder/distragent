@@ -172,10 +172,11 @@ function summarizeCardOutcome(card, exitCode) {
   const texts = (card.logs || []).map((l) => l.text || '');
   if (exitCode === 0) {
     const tail = texts.slice(-6).reverse().find((t) => t && !t.startsWith('===') && !t.startsWith('---') && !t.startsWith('  ['));
-    return tail ? tail.slice(0, 180) : 'Completed cleanly (exit 0).';
+    const healNote = card.retryCount > 0 ? ` (auto-healed on retry ${card.retryCount})` : '';
+    return (tail ? tail.slice(0, 170) : 'Completed cleanly (exit 0).') + healNote;
   }
-  const hitMax = texts.some((t) => /DONE in \d+ turns/i.test(t) || /Turn 18\/18/i.test(t));
-  const errLine = [...texts].reverse().find((t) => /EXIT [1-9]|Error:|failed|not recognized|Exception|cannot find/i.test(t));
+  const hitMax = texts.some((t) => /DONE in \d+ turns/i.test(t) || /Turn \d+\/\d+/i.test(t) && texts.slice(-4).some(x => /DONE in/i.test(x)));
+  const errLine = [...texts].reverse().find((t) => /EXIT [1-9]|Error:|failed|not recognized|Exception|cannot find|HTTP 5\d\d/i.test(t));
   if (hitMax && errLine) {
     return `Reached max turns (exit ${exitCode}). Last error: ${errLine.replace(/^\s*<=\s*/, '').slice(0, 160)}`;
   }
@@ -184,22 +185,114 @@ function summarizeCardOutcome(card, exitCode) {
   return `Worker exited with code ${exitCode}. Inspect logs below for details.`;
 }
 
-function runCard(card) {
+async function pickAlternateNode(currentNode) {
+  const probes = await Promise.all(Object.values(NODES).map(probeNode));
+  const cur = String(currentNode || '').toLowerCase();
+  const others = probes
+    .filter((p) => p.online && p.id !== cur)
+    .sort((a, b) => (a.busy - b.busy) || (a.priority - b.priority));
+  return others[0]?.id || cur || 'main';
+}
+
+async function planAutoHealRetry(card, exitCode) {
+  const nextAttempt = (card.retryCount || 0) + 1;
+  const texts = (card.logs || []).map((l) => l.text || '');
+  const recentWindow = texts.slice(-30).join('\n');
+
+  const hitMaxTurns = /DONE in \d+ turns|maxTurns|Turn (18\/18|24\/24|28\/28)/i.test(recentWindow);
+  const hitTokenOrThink = /budget reached|max_tokens|context length|exceeds the available context|finish=length/i.test(recentWindow);
+  const hitGpuOrHttp = /HTTP 5\d\d|ECONNREFUSED|fetch failed|Failed to parse tool call|socket hang up|ETIMEDOUT|timeout/i.test(recentWindow);
+  const lastErr = [...texts].reverse().find((t) => /EXIT [1-9]|Error:|failed|Exception|HTTP 5\d\d|not found/i.test(t)) || `exit code ${exitCode}`;
+
+  const progressTail = texts
+    .filter((t) => t && !/^\s*\[think\]/i.test(t) && !/^\s*\[(?:main|dell|laptop)\s+:/i.test(t))
+    .slice(-10)
+    .map((t) => t.slice(0, 180))
+    .join('\n');
+
+  let category = 'execution_error';
+  let overrideNode = card.node || 'auto';
+  let overrideNoThink = true; // Fast direct-act mode avoids reasoning stalls on retry
+  let overrideMaxTurns = 28;
+  let strategyLabel = 'fast direct-act mode';
+  let guidance = '';
+
+  if (hitGpuOrHttp) {
+    category = 'gpu_or_http_error';
+    overrideNode = await pickAlternateNode(card.node);
+    strategyLabel = `failover to ${overrideNode.toUpperCase()} (fast mode)`;
+    guidance = `Previous attempt hit a GPU/network/JSON error (${lastErr.slice(0, 140)}). You have been failed over to ${overrideNode.toUpperCase()} in fast mode. Inspect current files on disk, finish the remaining changes cleanly with concise tool calls, verify syntax with node --check, and stop.`;
+  } else if (hitMaxTurns || hitTokenOrThink) {
+    category = hitTokenOrThink ? 'token_limit' : 'max_turns';
+    if (nextAttempt >= 2) {
+      overrideNode = await pickAlternateNode(card.node);
+      strategyLabel = `failover to ${overrideNode.toUpperCase()} (fast direct-act)`;
+    } else {
+      strategyLabel = 'fast direct-act mode (maxTurns=28)';
+    }
+    guidance = 'Previous attempt ran out of turns/tokens while analyzing. Do NOT re-read entire files unnecessarily or over-analyze. Check what is already on disk, apply the exact concrete edits immediately, verify with node --check, and finish cleanly.';
+  } else {
+    category = 'execution_error';
+    if (nextAttempt >= 2) {
+      overrideNode = await pickAlternateNode(card.node);
+      strategyLabel = `alternate GPU ${overrideNode.toUpperCase()} (targeted fix)`;
+    } else {
+      strategyLabel = 'targeted retry (fast mode)';
+    }
+    guidance = `Previous attempt exited with error: ${lastErr.slice(0, 180)}. Fix that root issue directly, verify with node --check, and conclude cleanly.`;
+  }
+
+  const basePrompt = card.originalPrompt || card.prompt;
+  const nextPrompt = [
+    `[AUTO-HEAL RETRY ${nextAttempt}/${card.maxRetries ?? 2} — reason: ${category}]`,
+    guidance,
+    progressTail ? `\nRecent progress from previous attempt:\n${progressTail}` : '',
+    `\nOriginal task:\n${basePrompt}`,
+  ].filter(Boolean).join('\n');
+
+  return {
+    category,
+    nextAttempt,
+    overrideNode,
+    overrideNoThink,
+    overrideMaxTurns,
+    strategyLabel,
+    nextPrompt,
+  };
+}
+
+function runCard(card, retryOpts = null) {
   if (activeProcs.has(card.id)) return card;
+  const isRetry = !!retryOpts?.isRetry;
   const targetCwd = card.cwd && fs.existsSync(card.cwd) ? path.resolve(card.cwd) : config.defaultWorkspace;
   card.cwd = targetCwd;
   card.column = 'running';
   card.status = 'running';
-  card.startedAt = new Date().toISOString();
+  if (!isRetry) {
+    card.originalPrompt = card.originalPrompt || card.prompt;
+    card.startedAt = new Date().toISOString();
+    card.retryCount = 0;
+    card.maxRetries = card.mode === 'test' ? 0 : (card.maxRetries ?? 2);
+    card.retryStrategy = null;
+    card.failureReason = null;
+    card.summary = null;
+    card.logs = [];
+  }
   card.endedAt = null;
   card.durationSec = null;
   card.exitCode = null;
-  card.logs = [];
-  card.nodes = card.mode === 'swarm' ? ['main', 'dell', 'laptop'] : [card.node || 'auto'];
+  const activeNode = retryOpts?.overrideNode || card.node || 'auto';
+  const activeNoThink = retryOpts?.overrideNoThink !== undefined ? retryOpts.overrideNoThink : (card.noThink === true);
+  const activeMaxTurns = retryOpts?.overrideMaxTurns || card.maxTurns || 24;
+  const activePrompt = retryOpts?.nextPrompt || card.originalPrompt || card.prompt;
+  if (retryOpts?.overrideNode && card.mode !== 'swarm') {
+    card.node = retryOpts.overrideNode;
+  }
+  card.nodes = card.mode === 'swarm' ? ['main', 'dell', 'laptop'] : [activeNode];
   saveCards();
   broadcast('card', card);
 
-  const t0 = Date.now();
+  const originStartMs = card.startedAt ? new Date(card.startedAt).getTime() : Date.now();
   const engineDir = path.join(__dirname, 'engine');
   let scriptPath = path.join(engineDir, 'Local-Coder.cjs');
   let spawnArgs = [];
@@ -211,26 +304,26 @@ function runCard(card) {
   } else if (card.mode === 'swarm') {
     scriptPath = path.join(engineDir, 'Workbench-CLI.cjs');
     spawnArgs = ['--cwd', targetCwd];
-    if (card.noThink === true) spawnArgs.push('--no-think'); else spawnArgs.push('--think');
+    if (activeNoThink) spawnArgs.push('--no-think'); else spawnArgs.push('--think');
     if (card.worktree === false) spawnArgs.push('--no-worktree');
-    spawnArgs.push(`/swarm ${card.prompt}`);
+    spawnArgs.push(`/swarm ${activePrompt}`);
   } else if (card.mode === 'browse') {
     scriptPath = path.join(engineDir, 'Local-Coder.cjs');
-    spawnArgs = ['--node', card.node === 'auto' ? 'main' : (card.node || 'main'), '--cwd', targetCwd, '--browser', '--router'];
+    spawnArgs = ['--node', activeNode === 'auto' ? 'main' : activeNode, '--cwd', targetCwd, '--max-turns', String(activeMaxTurns), '--browser', '--router'];
     if (card.headed) spawnArgs.push('--headed');
-    if (card.noThink === true) spawnArgs.push('--no-think');
-    spawnArgs.push(`Use browser_open, browser_snapshot, browser_act, browser_screenshot, and vision_inspect as needed to complete this web task, then browser_close when done:\n${card.prompt}`);
+    if (activeNoThink) spawnArgs.push('--no-think');
+    spawnArgs.push(`Use browser_open, browser_snapshot, browser_act, browser_screenshot, and vision_inspect as needed to complete this web task, then browser_close when done:\n${activePrompt}`);
   } else {
-    try { createCheckpoint(targetCwd, 'distragent'); } catch {}
+    if (!isRetry) { try { createCheckpoint(targetCwd, 'distragent'); } catch {} }
     scriptPath = path.join(engineDir, 'Local-Coder.cjs');
-    spawnArgs = ['--node', card.node || 'auto', '--cwd', targetCwd, '--router'];
-    if (card.noThink === true) spawnArgs.push('--no-think');
+    spawnArgs = ['--node', activeNode, '--cwd', targetCwd, '--max-turns', String(activeMaxTurns), '--router'];
+    if (activeNoThink) spawnArgs.push('--no-think');
     if (card.headed) spawnArgs.push('--headed');
     if (card.files && card.files.length > 0) {
       spawnArgs.push('--files', card.files.join(','));
       spawnArgs.push('--allowed-files', card.files.join(','));
     }
-    spawnArgs.push(card.prompt);
+    spawnArgs.push(activePrompt);
   }
 
   const child = spawn(process.execPath, [scriptPath, ...spawnArgs], {
@@ -246,21 +339,57 @@ function runCard(card) {
     outBuf += chunk.toString('utf8');
     const lines = outBuf.split('\n');
     outBuf = lines.pop() || '';
-    for (const ln of lines) appendCardLog(card, ln, card.mode === 'swarm' ? 'SYNDICATE' : (card.node || 'MAIN'));
+    for (const ln of lines) appendCardLog(card, ln, card.mode === 'swarm' ? 'SYNDICATE' : activeNode);
   };
   child.stdout.on('data', handleData);
   child.stderr.on('data', handleData);
-  child.on('close', (code) => {
-    if (outBuf.trim()) appendCardLog(card, outBuf, card.mode === 'swarm' ? 'SYNDICATE' : (card.node || 'MAIN'));
+  child.on('close', async (code) => {
+    if (outBuf.trim()) appendCardLog(card, outBuf, card.mode === 'swarm' ? 'SYNDICATE' : activeNode);
     activeProcs.delete(card.id);
-    card.exitCode = code ?? 1;
+    const exitCode = code ?? 1;
+
+    // Auto-Heal: if worker failed unexpectedly (not manually cancelled) and retries remain, adapt strategy & continue!
+    const maxRetries = card.maxRetries ?? (card.mode === 'test' ? 0 : 2);
+    if (card.status === 'running' && exitCode !== 0 && card.mode !== 'test' && (card.retryCount || 0) < maxRetries) {
+      try {
+        const plan = await planAutoHealRetry(card, exitCode);
+        // Re-check card wasn't cancelled while planning
+        if (card.status === 'running') {
+          card.retryCount = plan.nextAttempt;
+          card.retryStrategy = `${plan.category} → ${plan.strategyLabel}`;
+          appendCardLog(
+            card,
+            `[AUTO-HEAL] Attempt ${plan.nextAttempt}/${maxRetries} (${plan.category}): switching to ${plan.strategyLabel}…`,
+            'AUTO-HEAL'
+          );
+          saveCards();
+          broadcast('card', card);
+          setTimeout(() => {
+            if (card.status === 'running' && !activeProcs.has(card.id)) {
+              runCard(card, {
+                isRetry: true,
+                nextPrompt: plan.nextPrompt,
+                overrideNode: plan.overrideNode,
+                overrideNoThink: plan.overrideNoThink,
+                overrideMaxTurns: plan.overrideMaxTurns,
+              });
+            }
+          }, 1200);
+          return;
+        }
+      } catch (healErr) {
+        appendCardLog(card, `[AUTO-HEAL] Retry planner error: ${healErr.message}`, 'AUTO-HEAL');
+      }
+    }
+
+    card.exitCode = exitCode;
     card.endedAt = new Date().toISOString();
-    card.durationSec = Number(((Date.now() - t0) / 1000).toFixed(1));
+    card.durationSec = Number(((Date.now() - originStartMs) / 1000).toFixed(1));
     if (card.status === 'running') {
-      card.status = code === 0 ? 'done' : 'failed';
-      card.column = code === 0 ? 'done' : 'review';
-      card.failureReason = code === 0 ? null : summarizeCardOutcome(card, card.exitCode);
-      card.summary = code === 0 ? summarizeCardOutcome(card, 0) : null;
+      card.status = exitCode === 0 ? 'done' : 'failed';
+      card.column = exitCode === 0 ? 'done' : 'review';
+      card.failureReason = exitCode === 0 ? null : summarizeCardOutcome(card, card.exitCode);
+      card.summary = exitCode === 0 ? summarizeCardOutcome(card, 0) : null;
     }
     saveCards();
     broadcast('card', card);
@@ -283,6 +412,8 @@ function createAndRunCard(b = {}) {
     cwd: b.cwd && fs.existsSync(b.cwd) ? path.resolve(b.cwd) : config.defaultWorkspace,
     files: Array.isArray(b.files) ? b.files : [],
     noThink: b.noThink === true,
+    maxTurns: b.maxTurns ? Number(b.maxTurns) : null,
+    maxRetries: b.maxRetries != null ? Number(b.maxRetries) : (mode === 'test' ? 0 : 2),
     worktree: b.worktree !== false,
     headed: !!b.headed,
     status: 'idle',

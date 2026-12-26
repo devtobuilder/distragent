@@ -27,6 +27,7 @@ const CH_COLORS = {
   VERIFY: 'text-emerald-300',
   SYNDICATE: 'text-indigo-300',
   SWARM: 'text-indigo-300',
+  'AUTO-HEAL': 'text-orange-300',
 };
 
 function getCardFailureReason(c) {
@@ -194,7 +195,11 @@ export default function KanbanView({
                           <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium border ${mm.cls}`}>
                             <MIcon className="w-3 h-3" /> {mm.label}
                           </span>
-                          {c.status === 'running' && <span className="text-[11px] text-amber-300 font-medium animate-pulse">Running…</span>}
+                          {c.status === 'running' && (
+                            <span className="text-[11px] text-amber-300 font-medium animate-pulse">
+                              {c.retryCount > 0 ? `Auto-retry ${c.retryCount}/${c.maxRetries || 2}…` : 'Running…'}
+                            </span>
+                          )}
                           {c.status === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-400" title="Completed cleanly (exit 0)" />}
                           {c.status === 'failed' && (
                             <span

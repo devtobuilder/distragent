@@ -38,7 +38,7 @@ function parseArgs(argv) {
   const opts = {
     node: 'auto',
     cwd: process.cwd(),
-    maxTurns: 18,
+    maxTurns: 24,
     maxTokens: 8192,
     noThink: false,
     quiet: false,

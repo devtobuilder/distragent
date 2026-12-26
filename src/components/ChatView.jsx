@@ -162,18 +162,21 @@ function formatActionLabel(tc, linkedCard) {
     case 'check_cluster_status':
       return active ? 'Checking cluster status' : 'Checked cluster status';
     case 'delegate_node': {
-      const node = String(a.node || 'node').toUpperCase();
+      const node = String(linkedCard?.node || a.node || 'node').toUpperCase();
       const target = Array.isArray(a.files) && a.files.length ? a.files.join(', ') : (a.title || 'task');
-      if (linkedCard?.status === 'running') return `Working… on ${node} · ${target}`;
-      if (linkedCard?.status === 'done') return `Done on ${node} · ${target}`;
-      if (linkedCard?.status === 'failed') return `Failed on ${node} · ${target}`;
+      const retryTag = linkedCard?.retryCount > 0 ? ` (auto-retry ${linkedCard.retryCount}/${linkedCard.maxRetries || 2})` : '';
+      if (linkedCard?.status === 'running') return `Working… on ${node}${retryTag} · ${target}`;
+      if (linkedCard?.status === 'done') return `Done on ${node}${retryTag} · ${target}`;
+      if (linkedCard?.status === 'failed') return `Failed on ${node}${retryTag} · ${target}`;
       return active ? `Working… delegating to ${node} · ${target}` : `Delegated to ${node} · ${target}`;
     }
-    case 'dispatch_swarm':
-      if (linkedCard?.status === 'running') return `Working… on 3-GPU Swarm · ${a.title || 'task'}`;
-      if (linkedCard?.status === 'done') return `Done on 3-GPU Swarm · ${a.title || 'task'}`;
-      if (linkedCard?.status === 'failed') return `Failed on 3-GPU Swarm · ${a.title || 'task'}`;
+    case 'dispatch_swarm': {
+      const retryTag = linkedCard?.retryCount > 0 ? ` (auto-retry ${linkedCard.retryCount}/${linkedCard.maxRetries || 2})` : '';
+      if (linkedCard?.status === 'running') return `Working… on 3-GPU Swarm${retryTag} · ${a.title || 'task'}`;
+      if (linkedCard?.status === 'done') return `Done on 3-GPU Swarm${retryTag} · ${a.title || 'task'}`;
+      if (linkedCard?.status === 'failed') return `Failed on 3-GPU Swarm${retryTag} · ${a.title || 'task'}`;
       return `Dispatched 3-GPU Swarm · ${a.title || 'task'}`;
+    }
     default: {
       const s = summarizeToolArgs(tc.name, a);
       return s ? `${tc.name} ${s}` : tc.name;
