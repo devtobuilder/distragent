@@ -39,6 +39,7 @@ function describeActiveWork(m) {
       default: return `Running ${runningTool.name}…`;
     }
   }
+  if (m.liveStatus) return m.liveStatus;
   if (m.isThinking) return 'Thinking…';
   if (m.content && m.content.trim().length > 0) return 'Writing response…';
   return `Starting on ${m.node ? String(m.node).toUpperCase() : 'local GPU'}…`;
@@ -476,6 +477,7 @@ export default function ChatView({
     let thinkingMs = 0;
     let isThinking = false;
     let inProgress = true;
+    let liveStatus = '';
     let toolCalls = [];
     let routedNode = asstMsg.node;
 
@@ -489,6 +491,7 @@ export default function ChatView({
               thinkingMs,
               isThinking,
               inProgress,
+              liveStatus,
               startedAt: turnStartedAt,
               elapsedMs: Date.now() - turnStartedAt,
               toolCalls: [...toolCalls],
@@ -534,17 +537,31 @@ export default function ChatView({
             routedNode = j.node || routedNode;
             if (j.thinkingEnabled) { isThinking = true; thinkStart = Date.now(); }
             pushState(false);
+          } else if (curEvent === 'status') {
+            const nodeLabel = String(j.node || routedNode || 'GPU').toUpperCase();
+            liveStatus = j.phase === 'summarizing'
+              ? `Summarizing on ${nodeLabel}…`
+              : `Analyzing on ${nodeLabel}${j.turn > 1 ? ` (step ${j.turn})` : ''}…`;
+            pushState(false);
           } else if (curEvent === 'thinking') {
             if (!thinkStart) thinkStart = Date.now();
             isThinking = true;
+            liveStatus = 'Thinking…';
             accReasoning += j.delta || '';
             thinkingMs = Date.now() - thinkStart;
+            pushState(false);
+          } else if (curEvent === 'tool_preparing') {
+            isThinking = false;
+            const cnt = j.count > 1 ? ` #${j.count}` : '';
+            const ch = j.chars > 0 ? ` (${j.chars.toLocaleString()} chars)` : '';
+            liveStatus = `Preparing ${j.name}${cnt}${ch}…`;
             pushState(false);
           } else if (curEvent === 'content') {
             if (isThinking) {
               isThinking = false;
               if (thinkStart) thinkingMs = Date.now() - thinkStart;
             }
+            liveStatus = 'Writing response…';
             accText += j.delta || '';
             pushState(false);
           } else if (curEvent === 'tool_start') {
@@ -552,6 +569,7 @@ export default function ChatView({
               isThinking = false;
               if (thinkStart) thinkingMs = Date.now() - thinkStart;
             }
+            liveStatus = '';
             toolCalls = [...toolCalls, { id: j.id, name: j.name, args: j.args, status: 'running', output: null, ok: null, ms: null }];
             pushState(false);
           } else if (curEvent === 'tool_result') {
@@ -561,6 +579,7 @@ export default function ChatView({
             pushState(false);
           } else if (curEvent === 'done') {
             isThinking = false;
+            liveStatus = '';
             if (j.thinkingMs) thinkingMs = j.thinkingMs;
             if (j.node) routedNode = j.node;
           } else if (curEvent === 'error') {

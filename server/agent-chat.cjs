@@ -500,6 +500,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
     let turnsUsed = 0;
     let forceNoThinkNext = false;
     let finalizeAfterDispatch = false;
+    let emittedAnyContent = false;
     const MAX_THINK_CHARS = Number(body.maxThinkChars) || 2600;
 
     for (let turn = 0; turn < maxTurns; turn++) {
@@ -509,6 +510,12 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       const useThinkThisTurn = enableThinking && !forceNoThinkNext && !finalizeAfterDispatch;
       forceNoThinkNext = false;
       const useToolsThisTurn = hasAnyTools && !finalizeAfterDispatch;
+
+      sendEv('status', {
+        phase: finalizeAfterDispatch ? 'summarizing' : 'prefill',
+        turn: turnsUsed,
+        node: target.id,
+      });
 
       const upstreamBody = {
         model: target.model,
@@ -551,6 +558,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       let thinkStartedAt = null;
       let thinkEndedAt = null;
       let thinkCapped = false;
+      let lastToolPrepSentAt = 0;
       const toolMap = new Map(); // index -> { id, name, arguments }
 
       const emitThink = (delta) => {
@@ -567,6 +575,10 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       };
       const emitContent = (delta) => {
         if (!delta) return;
+        if (!turnContent && emittedAnyContent) {
+          sendEv('content', { delta: '\n\n' });
+        }
+        emittedAnyContent = true;
         turnContent += delta;
         sendEv('content', { delta });
       };
@@ -597,20 +609,34 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
             if (d.content) splitter.pushContent(d.content);
 
             if (Array.isArray(d.tool_calls)) {
+              let latestEntry = null;
               for (const tc of d.tool_calls) {
                 const idx = tc.index ?? 0;
                 if (!toolMap.has(idx)) {
-                  toolMap.set(idx, {
+                  const created = {
                     id: tc.id || `call_${turn}_${idx}`,
                     name: tc.function?.name || '',
                     arguments: tc.function?.arguments || '',
-                  });
+                  };
+                  toolMap.set(idx, created);
+                  latestEntry = created;
                 } else {
                   const cur = toolMap.get(idx);
                   if (tc.id) cur.id = tc.id;
                   if (tc.function?.name) cur.name += tc.function.name;
                   if (tc.function?.arguments) cur.arguments += tc.function.arguments;
+                  latestEntry = cur;
                 }
+              }
+              const now = Date.now();
+              if (latestEntry && latestEntry.name && (now - lastToolPrepSentAt >= 180 || latestEntry.arguments.length < 24)) {
+                lastToolPrepSentAt = now;
+                sendEv('tool_preparing', {
+                  id: latestEntry.id,
+                  name: latestEntry.name,
+                  count: toolMap.size,
+                  chars: latestEntry.arguments.length,
+                });
               }
             }
           }
