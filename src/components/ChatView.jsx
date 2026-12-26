@@ -379,6 +379,8 @@ export default function ChatView({
   const [voiceErr, setVoiceErr] = useState('');
   const abortRef = useRef(null);
   const finalizeAbortRef = useRef(null);
+  const scrollBoxRef = useRef(null);
+  const isAtBottomRef = useRef(true);
   const bottomRef = useRef(null);
   const fileRef = useRef(null);
   const dictRecRef = useRef(null);
@@ -390,9 +392,32 @@ export default function ChatView({
   const messages = chat?.messages || [];
   useEffect(() => { chatRef.current = chat; }, [chat]);
 
+  function handleChatScroll() {
+    const el = scrollBoxRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isAtBottomRef.current = distFromBottom <= 80;
+  }
+
+  // Always snap to bottom when switching chats or sending a new message
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, streaming]);
+    isAtBottomRef.current = true;
+    const el = scrollBoxRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [chat?.id, messages.length]);
+
+  // Sticky auto-scroll: when scrolled at/near bottom, keep latest streamed tokens, actions & final report in view
+  const lastMsg = messages[messages.length - 1];
+  const scrollPulse = `${lastMsg?.content?.length || 0}:${lastMsg?.finalReport?.length || 0}:${lastMsg?.toolCalls?.length || 0}:${lastMsg?.reasoning?.length || 0}:${lastMsg?.inProgress ? 1 : 0}:${lastMsg?.finalizing ? 1 : 0}`;
+  useEffect(() => {
+    if (!isAtBottomRef.current) return;
+    const el = scrollBoxRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
+  }, [scrollPulse, streaming]);
 
   // Load project's Repo Map files whenever activeProject changes
   useEffect(() => {
@@ -1210,7 +1235,11 @@ export default function ChatView({
         </div>
       ) : (
         <>
-          <div className="flex-1 overflow-y-auto px-4 py-4">
+          <div
+            ref={scrollBoxRef}
+            onScroll={handleChatScroll}
+            className="flex-1 overflow-y-auto px-4 py-4"
+          >
             <div className="max-w-3xl mx-auto space-y-6">
               {messages.map((m) => (
                 <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start gap-3.5'}`}>
