@@ -260,6 +260,7 @@ export default function App() {
             onUpdateChat={handleUpdateChat}
             agents={agents}
             cards={cards}
+            onRefreshCards={refreshCards}
             onCreateKanbanAndRun={handleCreateKanbanAndRun}
             onOpenKanbanCard={(id) => { setSelectedCardId(id); setActiveView('kanban'); }}
           />

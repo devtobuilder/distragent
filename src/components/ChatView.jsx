@@ -45,7 +45,7 @@ function describeActiveWork(m) {
   return `Starting on ${m.node ? String(m.node).toUpperCase() : 'local GPU'}…`;
 }
 
-function WorkingStatusBar({ message, activeWorkers = [] }) {
+function WorkingStatusBar({ message, activeWorkers = [], onStopAll }) {
   const isWorking = !!(message?.inProgress || activeWorkers.length > 0);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -67,11 +67,23 @@ function WorkingStatusBar({ message, activeWorkers = [] }) {
   }
 
   return (
-    <div className="mt-1.5 inline-flex items-center gap-1.5 text-[13px] text-[#8e8e8e] select-none">
+    <div className="mt-1.5 inline-flex items-center gap-1.5 text-[13px] text-[#8e8e8e] select-none flex-wrap">
       <Loader2 className="w-3.5 h-3.5 animate-spin opacity-75 shrink-0" />
       <span className="animate-pulse">Working · {label}</span>
       <span className="opacity-60">·</span>
       <span className="tabular-nums opacity-85">{formatElapsed(elapsed)}</span>
+      {onStopAll && (
+        <>
+          <span className="opacity-60">·</span>
+          <button
+            type="button"
+            onClick={onStopAll}
+            className="text-[12px] text-red-400/80 hover:text-red-300 underline underline-offset-2 transition cursor-pointer"
+          >
+            {activeWorkers.length > 1 ? 'stop all' : 'stop'}
+          </button>
+        </>
+      )}
     </div>
   );
 }
@@ -172,7 +184,7 @@ function formatActionLabel(tc, linkedCard) {
   }
 }
 
-function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
+function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, onStopCard, linkedCard }) {
   const [open, setOpen] = useState(!!defaultOpen);
   useEffect(() => { setOpen(!!defaultOpen); }, [defaultOpen]);
 
@@ -227,6 +239,15 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
             className="text-[11.5px] text-[#7a7a7a] hover:text-[#e5e5e5] underline underline-offset-2 transition cursor-pointer"
           >
             {workerRunning ? 'watch live' : 'open card'}
+          </button>
+        )}
+        {tc.cardId && workerRunning && onStopCard && (
+          <button
+            type="button"
+            onClick={() => onStopCard(tc.cardId)}
+            className="text-[11.5px] text-red-400/80 hover:text-red-300 underline underline-offset-2 transition cursor-pointer"
+          >
+            stop
           </button>
         )}
       </div>
@@ -347,6 +368,7 @@ export default function ChatView({
   onUpdateChat,
   agents,
   cards = [],
+  onRefreshCards,
   onCreateKanbanAndRun,
   onOpenKanbanCard,
 }) {
@@ -420,10 +442,30 @@ export default function ChatView({
     }
   }
 
-  function stopStream() {
+  const chatLinkedCardIds = new Set(
+    messages.flatMap((m) => (m.toolCalls || []).map((tc) => tc.cardId).filter(Boolean))
+  );
+  const chatActiveWorkers = cards.filter((c) => c.status === 'running' && chatLinkedCardIds.has(c.id));
+
+  async function stopCard(cardId) {
+    try {
+      await api.cancelCard(cardId);
+      if (onRefreshCards) await onRefreshCards();
+    } catch {}
+  }
+
+  async function stopAllActive(workerList = chatActiveWorkers) {
     abortRef.current?.abort();
     streamingRef.current = false;
     setStreaming(false);
+    if (workerList.length > 0) {
+      await Promise.all(workerList.map((c) => api.cancelCard(c.id).catch(() => {})));
+      if (onRefreshCards) await onRefreshCards();
+    }
+  }
+
+  function stopStream() {
+    stopAllActive(chatActiveWorkers);
   }
 
   async function toggleDictation() {
@@ -886,8 +928,12 @@ export default function ChatView({
               {transcribing ? <Loader2 className="w-4 h-4 animate-spin" /> : (dictating ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />)}
             </button>
 
-            {streaming ? (
-              <button onClick={stopStream} className="w-8 h-8 rounded-full bg-white text-[#171717] flex items-center justify-center hover:bg-neutral-200 transition cursor-pointer" title="Stop generating">
+            {(streaming || chatActiveWorkers.length > 0) ? (
+              <button
+                onClick={stopStream}
+                className="w-8 h-8 rounded-full bg-white text-[#171717] flex items-center justify-center hover:bg-neutral-200 transition cursor-pointer"
+                title={chatActiveWorkers.length > 0 ? `Stop chat & ${chatActiveWorkers.length} running GPU worker(s)` : 'Stop generating'}
+              >
                 <Square className="w-3.5 h-3.5 fill-current" />
               </button>
             ) : (input.trim() || imageUrl) ? (
@@ -1105,6 +1151,7 @@ export default function ChatView({
                               tc={tc}
                               defaultOpen={expandAllActivity}
                               onOpenKanbanCard={onOpenKanbanCard}
+                              onStopCard={stopCard}
                               linkedCard={tc.cardId ? cards.find((c) => c.id === tc.cardId) : null}
                             />
                           ))}
@@ -1129,7 +1176,11 @@ export default function ChatView({
 
                         return (
                           <>
-                            <WorkingStatusBar message={m} activeWorkers={activeWorkers} />
+                            <WorkingStatusBar
+                              message={m}
+                              activeWorkers={activeWorkers}
+                              onStopAll={() => stopAllActive(activeWorkers)}
+                            />
 
                             {!m.inProgress && activeWorkers.length === 0 && (m.content || m.toolCalls?.length > 0) && (
                               <div className="flex items-center gap-2 mt-2 text-[11px] text-[#7a7a7a]">
