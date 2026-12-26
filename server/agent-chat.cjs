@@ -481,7 +481,8 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       'When the user asks you to work with all nodes, split work across the cluster, or delegate tasks:',
       '1. Immediately call `delegate_node` in parallel (once per GPU: `main`, `dell`, `laptop`, assigning disjoint `files` to each so they never conflict) OR call `dispatch_swarm` for a unified 3-GPU swarm.',
       '2. Keep each `delegate_node` prompt crisp and concise (2-5 sentences with exact bug symptoms and target files — NEVER write multi-kilobyte essays inside JSON tool arguments).',
-      '3. After the tool calls succeed, concisely report the exact card IDs, assigned GPU nodes, and files so the user can watch them live on the Kanban board.',
+      '3. Once `delegate_node` or `dispatch_swarm` returns `dispatched: true`, do NOT call `check_cluster_status` in the same turn — immediately reply with a concise table of the dispatched Card IDs, GPU nodes, and files so the GPUs can execute immediately.',
+      '4. Only call `vision_inspect` when an actual image file path exists on disk.',
     ].join('\n');
 
     if (hasAnyTools) {
@@ -497,32 +498,50 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
 
     let totalThinkMs = 0;
     let turnsUsed = 0;
+    let forceNoThinkNext = false;
+    let finalizeAfterDispatch = false;
+    const MAX_THINK_CHARS = Number(body.maxThinkChars) || 2600;
 
     for (let turn = 0; turn < maxTurns; turn++) {
       if (closed) break;
       turnsUsed++;
 
+      const useThinkThisTurn = enableThinking && !forceNoThinkNext && !finalizeAfterDispatch;
+      forceNoThinkNext = false;
+      const useToolsThisTurn = hasAnyTools && !finalizeAfterDispatch;
+
       const upstreamBody = {
         model: target.model,
         messages: conv,
         stream: true,
-        temperature: body.temperature ?? (enableThinking ? 0.45 : 0.25),
-        max_tokens: Math.max(Number(body.max_tokens) || 0, hasAnyTools ? 8192 : (enableThinking ? 4096 : 2048)),
-        chat_template_kwargs: { enable_thinking: enableThinking },
+        temperature: body.temperature ?? (useThinkThisTurn ? 0.45 : 0.25),
+        max_tokens: Math.max(Number(body.max_tokens) || 0, useToolsThisTurn ? 8192 : (useThinkThisTurn ? 4096 : 2048)),
+        chat_template_kwargs: { enable_thinking: useThinkThisTurn },
       };
-      if (hasAnyTools) {
+      if (useToolsThisTurn) {
         upstreamBody.tools = activeTools;
         upstreamBody.tool_choice = 'auto';
       }
 
-      const upstreamRes = await fetch(`http://${target.host}:${target.port}/v1/chat/completions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(upstreamBody),
-        signal: abortCtrl.signal,
-      });
+      const turnAbort = new AbortController();
+      const onOuterAbort = () => turnAbort.abort();
+      abortCtrl.signal.addEventListener('abort', onOuterAbort, { once: true });
+
+      let upstreamRes;
+      try {
+        upstreamRes = await fetch(`http://${target.host}:${target.port}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(upstreamBody),
+          signal: turnAbort.signal,
+        });
+      } catch (e) {
+        abortCtrl.signal.removeEventListener('abort', onOuterAbort);
+        throw e;
+      }
 
       if (!upstreamRes.ok) {
+        abortCtrl.signal.removeEventListener('abort', onOuterAbort);
         const errText = await upstreamRes.text().catch(() => `HTTP ${upstreamRes.status}`);
         throw new Error(`GPU ${target.id} error (${upstreamRes.status}): ${errText.slice(0, 300)}`);
       }
@@ -531,14 +550,20 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       let turnThinking = '';
       let thinkStartedAt = null;
       let thinkEndedAt = null;
+      let thinkCapped = false;
       const toolMap = new Map(); // index -> { id, name, arguments }
 
       const emitThink = (delta) => {
-        if (!delta) return;
+        if (!delta || thinkCapped) return;
         if (!thinkStartedAt) thinkStartedAt = Date.now();
         thinkEndedAt = Date.now();
         turnThinking += delta;
         sendEv('thinking', { delta });
+        if (useThinkThisTurn && turnThinking.length >= MAX_THINK_CHARS && !turnContent && toolMap.size === 0) {
+          thinkCapped = true;
+          sendEv('thinking', { delta: '\n[reasoning budget reached — executing action now]' });
+          turnAbort.abort();
+        }
       };
       const emitContent = (delta) => {
         if (!delta) return;
@@ -551,50 +576,65 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       const dec = new TextDecoder();
       let buf = '';
 
-      while (!closed) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n')) !== -1) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line.startsWith('data:')) continue;
-          const raw = line.slice(5).trim();
-          if (raw === '[DONE]') continue;
-          let j;
-          try { j = JSON.parse(raw); } catch { continue; }
-          const d = j.choices?.[0]?.delta;
-          if (!d) continue;
+      try {
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (raw === '[DONE]') continue;
+            let j;
+            try { j = JSON.parse(raw); } catch { continue; }
+            const d = j.choices?.[0]?.delta;
+            if (!d) continue;
 
-          if (d.reasoning_content) emitThink(d.reasoning_content);
-          if (d.content) splitter.pushContent(d.content);
+            if (d.reasoning_content) emitThink(d.reasoning_content);
+            if (d.content) splitter.pushContent(d.content);
 
-          if (Array.isArray(d.tool_calls)) {
-            for (const tc of d.tool_calls) {
-              const idx = tc.index ?? 0;
-              if (!toolMap.has(idx)) {
-                toolMap.set(idx, {
-                  id: tc.id || `call_${turn}_${idx}`,
-                  name: tc.function?.name || '',
-                  arguments: tc.function?.arguments || '',
-                });
-              } else {
-                const cur = toolMap.get(idx);
-                if (tc.id) cur.id = tc.id;
-                if (tc.function?.name) cur.name += tc.function.name;
-                if (tc.function?.arguments) cur.arguments += tc.function.arguments;
+            if (Array.isArray(d.tool_calls)) {
+              for (const tc of d.tool_calls) {
+                const idx = tc.index ?? 0;
+                if (!toolMap.has(idx)) {
+                  toolMap.set(idx, {
+                    id: tc.id || `call_${turn}_${idx}`,
+                    name: tc.function?.name || '',
+                    arguments: tc.function?.arguments || '',
+                  });
+                } else {
+                  const cur = toolMap.get(idx);
+                  if (tc.id) cur.id = tc.id;
+                  if (tc.function?.name) cur.name += tc.function.name;
+                  if (tc.function?.arguments) cur.arguments += tc.function.arguments;
+                }
               }
             }
           }
         }
+      } catch (streamErr) {
+        if (!thinkCapped) throw streamErr;
+      } finally {
+        abortCtrl.signal.removeEventListener('abort', onOuterAbort);
       }
 
       splitter.flush();
       if (thinkStartedAt && thinkEndedAt) totalThinkMs += Math.max(100, thinkEndedAt - thinkStartedAt);
 
+      if (thinkCapped && !closed && turn < maxTurns - 1) {
+        // Transition cleanly from capped reasoning straight into direct tool execution / final answer
+        const summaryNote = turnThinking.slice(-900).trim();
+        conv.push({ role: 'assistant', content: `Plan notes:\n${summaryNote}` });
+        conv.push({ role: 'user', content: 'Now immediately execute the needed tool calls (concise arguments) or give your final response without further reasoning.' });
+        forceNoThinkNext = true;
+        continue;
+      }
+
       const toolCalls = Array.from(toolMap.values()).filter(t => t.name);
-      if (!hasAnyTools || toolCalls.length === 0) {
+      if (!useToolsThisTurn || toolCalls.length === 0) {
         break;
       }
 
@@ -636,10 +676,12 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       });
 
       // Execute each valid tool call and stream start/result events live
+      let dispatchedCardThisTurn = false;
       for (const { tc, parsed } of validCalls) {
         if (closed) break;
         sendEv('tool_start', { id: tc.id, name: tc.name, args: parsed });
         const result = await executeTool(tc.name, parsed, cwd, { createAndRunCard, getClusterSnapshot });
+        if (result.ok && result.cardId) dispatchedCardThisTurn = true;
         sendEv('tool_result', {
           id: tc.id,
           name: tc.name,
@@ -663,6 +705,9 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
           role: 'user',
           content: `Note: ${validCalls.length} tool call(s) succeeded above, but a trailing call (${brokenCalls.map(b => b.name).join(', ')}) was truncated mid-JSON. Dispatch any remaining task now with concise arguments, then summarize.`,
         });
+      } else if (dispatchedCardThisTurn && turn < maxTurns - 1) {
+        // Cards are already running on the GPUs — wrap up concisely on the next turn without polling so Main GPU is freed immediately!
+        finalizeAfterDispatch = true;
       }
 
       // Separate multi-turn thinking visually if the next turn thinks again
