@@ -15,6 +15,7 @@ const voice = require('./voice.cjs');
 const { handleAgentChatStream } = require('./agent-chat.cjs');
 const { buildRepoMap, createCheckpoint, listCheckpoints, undoCheckpoint } = require('./engine/Repo-Map.cjs');
 const { visionInspect } = require('./engine/Vision-Tool.cjs');
+const { verifyProject } = require('./engine/Verify-Project.cjs');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
@@ -346,7 +347,25 @@ function runCard(card, retryOpts = null) {
   child.on('close', async (code) => {
     if (outBuf.trim()) appendCardLog(card, outBuf, card.mode === 'swarm' ? 'SYNDICATE' : activeNode);
     activeProcs.delete(card.id);
-    const exitCode = code ?? 1;
+    let exitCode = code ?? 1;
+
+    // Automatic post-edit syntax gate for coder cards: if a worker exited 0 with broken JS syntax, treat as failure so Auto-Heal fixes it!
+    if (card.status === 'running' && exitCode === 0 && card.mode === 'coder' && Array.isArray(card.files) && card.files.length > 0) {
+      const { execSync } = require('node:child_process');
+      for (const rel of card.files) {
+        if (!/\.(?:js|cjs|mjs)$/i.test(rel)) continue;
+        const fp = path.resolve(targetCwd, rel);
+        if (!fs.existsSync(fp)) continue;
+        try {
+          execSync(`"${process.execPath}" --check "${fp}"`, { cwd: targetCwd, env: buildWorkerEnv(), timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        } catch (synErr) {
+          const msg = (synErr.stderr || synErr.stdout || synErr.message || '').toString().trim().slice(0, 300);
+          appendCardLog(card, `[VERIFY] Syntax error detected in ${rel}: ${msg}`, 'VERIFY');
+          exitCode = 1;
+          break;
+        }
+      }
+    }
 
     // Auto-Heal: if worker failed unexpectedly (not manually cancelled) and retries remain, adapt strategy & continue!
     const maxRetries = card.maxRetries ?? (card.mode === 'test' ? 0 : 2);
@@ -976,17 +995,27 @@ const server = http.createServer(async (req, res) => {
         }).join('\n\n');
 
         const dispatchedNodeNames = [...new Set(matched.map(c => String(c.node || 'auto').toUpperCase()))].join(', ');
+        const verifyCwd = b.cwd && fs.existsSync(b.cwd) ? b.cwd : (matched[0]?.cwd || config.defaultWorkspace);
+        let liveVerifyBlock = '';
+        if (matched.some(c => c.mode === 'coder' || c.mode === 'swarm')) {
+          try {
+            const vr = verifyProject(verifyCwd);
+            liveVerifyBlock = `\n\n### Automatic Post-Run Project Verification (${vr.kind})\n- Result: ${vr.ok ? 'PASS' : 'FAIL'}\n- Summary: ${vr.summary}\n- Details:\n${String(vr.details || '').slice(0, 1800)}`;
+          } catch {}
+        }
+
         const sys = [
           'You are Distragent, the lead orchestrator of a 3-GPU local cluster.',
           `All ${matched.length} delegated worker card(s) from this turn (${dispatchedNodeNames}) have now finished running.`,
           'Write a crisp, deterministic final wrap-up report for the user:',
           `1. Report ONLY on the ${matched.length} card(s) listed below (${dispatchedNodeNames}). NEVER say other cluster nodes "returned no output" or "failed" if they were not dispatched in this batch!`,
           '2. Summarize concretely what each listed card changed or verified based on its actual worker output.',
-          '3. Clearly flag any listed card that exited non-zero (failed) with its exact reason.',
-          '4. Conclude with a clear, practical next step (e.g. ready to test!). Be concise and factual.',
+          '3. Report the Automatic Post-Run Project Verification result honestly (if PASS, confirm zero runtime/syntax errors; if FAIL, cite the exact failing check/error line).',
+          '4. Clearly flag any listed card that exited non-zero (failed) with its exact reason.',
+          '5. Conclude with a clear, practical next step. Be concise and factual.',
         ].join('\n');
 
-        const userMsg = `Original user goal:\n${b.originalPrompt || '(see delegated tasks)'}\n\nCompleted GPU Worker Reports:\n\n${reports}`;
+        const userMsg = `Original user goal:\n${b.originalPrompt || '(see delegated tasks)'}\n\nCompleted GPU Worker Reports:\n\n${reports}${liveVerifyBlock}`;
 
         sendEv('meta', { node: target.id, model: target.model });
         const upstreamRes = await fetch(`http://${target.host}:${target.port}/v1/chat/completions`, {

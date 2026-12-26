@@ -33,6 +33,8 @@ function describeActiveWork(m) {
       case 'write_file': return `Writing ${a.path || 'file'}…`;
       case 'run_cmd': return `Running ${String(a.command || 'command').slice(0, 42)}…`;
       case 'vision_inspect': return 'Inspecting image on Laptop Vision…';
+      case 'web_search': return `Searching web "${a.query || ''}"…`;
+      case 'verify_project': return 'Running automated project verification…';
       case 'delegate_node': return `Delegating to ${String(a.node || 'node').toUpperCase()}…`;
       case 'dispatch_swarm': return 'Launching 3-GPU Swarm…';
       case 'check_cluster_status': return 'Checking cluster status…';
@@ -160,6 +162,10 @@ function formatActionLabel(tc, linkedCard) {
     }
     case 'vision_inspect':
       return active ? `Inspecting ${a.imagePath || 'image'}` : `Inspected ${a.imagePath || 'image'}`;
+    case 'web_search':
+      return active ? `Searching web "${a.query || ''}"` : `Searched web "${a.query || ''}"`;
+    case 'verify_project':
+      return active ? 'Verifying project (syntax + runtime)' : failed ? 'Verification failed' : 'Verified project';
     case 'check_cluster_status':
       return active ? 'Checking cluster status' : 'Checked cluster status';
     case 'delegate_node': {

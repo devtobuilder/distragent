@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execSync } = require('node:child_process');
 const { visionInspect } = require('./engine/Vision-Tool.cjs');
+const { verifyProject, VERIFY_TOOL_SCHEMA } = require('./engine/Verify-Project.cjs');
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'release', '.wb-snapshots', '.wb-worktrees', '.electron-stage']);
 
@@ -156,6 +157,22 @@ const CHAT_TOOLS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: 'Search the web for references, documentation, audio/SFX techniques, or APIs.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query' },
+          limit: { type: 'integer', description: 'Max results (default 5)' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  VERIFY_TOOL_SCHEMA,
   {
     type: 'function',
     function: {
@@ -398,6 +415,34 @@ async function executeTool(name, args, cwd, hooks = {}) {
       }
     }
 
+    if (name === 'verify_project') {
+      const r = verifyProject(cwd);
+      return {
+        ok: r.ok,
+        output: `${r.ok ? 'VERIFY PASS' : 'VERIFY FAIL'} (${r.kind}): ${r.summary}\n${r.details}`,
+        ms: Date.now() - t0,
+      };
+    }
+
+    if (name === 'web_search') {
+      const q = encodeURIComponent(String(args?.query || '').trim());
+      if (!q) return { ok: false, output: 'Missing search query', ms: Date.now() - t0 };
+      const limit = Math.min(8, Math.max(1, Number(args?.limit) || 5));
+      const res = await fetch(`https://www.bing.com/search?format=rss&q=${q}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Distragent/1.0' },
+        signal: AbortSignal.timeout(10000),
+      });
+      const xml = await res.text();
+      const results = [];
+      const re = /<item><title>([\s\S]*?)<\/title><link>([\s\S]*?)<\/link><description>([\s\S]*?)<\/description>/gi;
+      const strip = (s) => s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
+      let m;
+      while ((m = re.exec(xml)) && results.length < limit) {
+        results.push(`${results.length + 1}. ${strip(m[1])}\n   ${strip(m[3])}\n   URL: ${strip(m[2])}`);
+      }
+      return { ok: true, output: results.length ? results.join('\n') : '(no search results found)', ms: Date.now() - t0 };
+    }
+
     if (name === 'vision_inspect') {
       const imgPath = path.isAbsolute(args?.imagePath || '') ? args.imagePath : safeResolve(cwd, args?.imagePath);
       const r = await visionInspect({ imagePath: imgPath, prompt: args?.prompt || 'Inspect this image carefully.' });
@@ -530,7 +575,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
 
     if (hasAnyTools) {
       const toolNote = enableTools
-        ? `${clusterBlock}\nYou also have direct workspace tools: list_files, read_file, search_text, patch_file, write_file, run_cmd, vision_inspect.`
+        ? `${clusterBlock}\nYou also have direct workspace tools: list_files, read_file, search_text, patch_file, write_file, run_cmd, web_search, verify_project, vision_inspect. Always call verify_project after direct code edits to catch real runtime/browser errors.`
         : clusterBlock;
       if (conv.length > 0 && conv[0].role === 'system') {
         conv[0].content += `\n\n${toolNote}`;

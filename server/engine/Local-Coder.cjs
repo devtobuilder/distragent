@@ -21,6 +21,7 @@ const readline = require('node:readline');
 const { buildRepoMap } = require('./Repo-Map.cjs');
 const { BrowserSession, BROWSER_TOOL_SCHEMAS } = require('./Browser-Tool.cjs');
 const { visionInspect, VISION_TOOL_SCHEMA } = require('./Vision-Tool.cjs');
+const { verifyProject, VERIFY_TOOL_SCHEMA } = require('./Verify-Project.cjs');
 
 const NODES = {
   main:   { port: 18080, model: 'workbench-code',     label: 'MAIN (RTX 3080)' },
@@ -192,17 +193,18 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'run_cmd',
-      description: 'Run a shell command in the workspace (Windows cmd.exe). Never use python -m http.server.',
+      description: 'Run a Windows cmd.exe command in the workspace. NEVER use Unix ls, cat, rm, sed, or grep (use list_files, read_file, grep_file, edit_file, and verify_project instead). Never use python -m http.server.',
       parameters: {
         type: 'object',
         properties: {
-          command: { type: 'string', description: 'Command to execute' },
+          command: { type: 'string', description: 'Windows command to execute' },
           timeoutSec: { type: 'integer', description: 'Timeout in seconds (default 60)' },
         },
         required: ['command'],
       },
     },
   },
+  VERIFY_TOOL_SCHEMA,
 ];
 
 function resolvePath(cwd, p) {
@@ -216,6 +218,10 @@ async function executeTool(name, args, cwd, ctx = {}) {
     return ctx.allowedFiles.some(a => path.resolve(cwd, a).toLowerCase() === norm);
   };
   try {
+    if (name === 'verify_project') {
+      const r = verifyProject(cwd);
+      return `${r.ok ? 'VERIFY PASS' : 'VERIFY FAIL'} (${r.kind}): ${r.summary}\n${r.details}`;
+    }
     if (name === 'vision_inspect') {
       const r = await visionInspect({ imagePath: args.imagePath, prompt: args.prompt, jsonMode: !!args.jsonMode, cwd });
       return `[VISION ${r.sec}s]\n${r.text}`;
@@ -271,16 +277,38 @@ async function executeTool(name, args, cwd, ctx = {}) {
       const normOld = String(args.oldText).replace(/\r\n/g, '\n');
       const normNew = String(args.newText).replace(/\r\n/g, '\n');
       const first = normOrig.indexOf(normOld);
-      if (first === -1) {
-        return `ERROR: oldText not found in ${fp}. Read the exact lines first and retry.`;
+      let updated = null;
+      let startLine = 1;
+      if (first !== -1) {
+        if (normOrig.indexOf(normOld, first + 1) !== -1) {
+          return `ERROR: oldText matched multiple locations in ${fp}. Include 2-3 more surrounding lines.`;
+        }
+        updated = normOrig.slice(0, first) + normNew + normOrig.slice(first + normOld.length);
+        startLine = normOrig.slice(0, first).split('\n').length;
+      } else {
+        // Resilient fallback: unique trimmed-line match so 1-2 space indentation drift never breaks a valid edit
+        const origLines = normOrig.split('\n');
+        const oldLines = normOld.split('\n').map(l => l.trim());
+        const matches = [];
+        for (let i = 0; i <= origLines.length - oldLines.length; i++) {
+          let ok = true;
+          for (let j = 0; j < oldLines.length; j++) {
+            if (origLines[i + j].trim() !== oldLines[j]) { ok = false; break; }
+          }
+          if (ok) matches.push(i);
+        }
+        if (matches.length === 1) {
+          const i = matches[0];
+          updated = [...origLines.slice(0, i), normNew, ...origLines.slice(i + oldLines.length)].join('\n');
+          startLine = i + 1;
+        } else if (matches.length > 1) {
+          return `ERROR: oldText matched ${matches.length} locations in ${fp}. Include 2-3 more surrounding lines.`;
+        } else {
+          return `ERROR: oldText not found in ${fp}. Read the exact lines first and retry.`;
+        }
       }
-      if (normOrig.indexOf(normOld, first + 1) !== -1) {
-        return `ERROR: oldText matched multiple locations in ${fp}. Include 2-3 more surrounding lines.`;
-      }
-      let updated = normOrig.slice(0, first) + normNew + normOrig.slice(first + normOld.length);
       if (usesCRLF) updated = updated.replace(/\n/g, '\r\n');
       fs.writeFileSync(fp, updated, 'utf8');
-      const startLine = normOrig.slice(0, first).split('\n').length;
       const oldCount = normOld.split('\n').length;
       const newCount = normNew.split('\n').length;
       return `OK: patched ${fp} at line ${startLine} (-${oldCount}/+${newCount} lines).`;
@@ -456,7 +484,8 @@ function buildSystemPrompt(cwd, opts = {}) {
     `You are a fast, direct local coding agent working in: ${cwd}`,
     'Rules:',
     '- Be concise and action-oriented. Read only the files you need, then edit directly with edit_file or write_file.',
-    '- Always verify JS syntax with `node --check <file>` and run the project test command after editing.',
+    '- Always verify JS syntax with `node --check <file>` AND call `verify_project` after editing to catch real runtime/browser errors before finishing.',
+    '- NEVER use Unix commands (`ls`, `cat`, `rm`, `grep`) in `run_cmd` on Windows — use `list_files`, `read_file`, `grep_file`, `edit_file`, and `verify_project`.',
     '- NEVER use `python -m http.server` on Windows (breaks ES module MIME types). Use `node C:\\Users\\pickl\\racing-game\\serve.cjs <port>`.',
     '- Never write throwaway scratch scripts or PNG parsers when an existing test command gives you JSON results.',
     '- Use `vision_inspect` to visually inspect screenshots when checking UI/3D layout.',
