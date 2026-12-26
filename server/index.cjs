@@ -198,7 +198,10 @@ function runCard(card) {
     spawnArgs = ['--node', card.node || 'auto', '--cwd', targetCwd, '--router'];
     if (card.noThink !== false) spawnArgs.push('--no-think');
     if (card.headed) spawnArgs.push('--headed');
-    if (card.files && card.files.length > 0) spawnArgs.push('--files', card.files.join(','));
+    if (card.files && card.files.length > 0) {
+      spawnArgs.push('--files', card.files.join(','));
+      spawnArgs.push('--allowed-files', card.files.join(','));
+    }
     spawnArgs.push(card.prompt);
   }
 
@@ -233,6 +236,65 @@ function runCard(card) {
   });
 
   return card;
+}
+
+function createAndRunCard(b = {}) {
+  const mode = b.mode || 'swarm';
+  const node = b.node || (mode === 'swarm' ? 'auto' : 'main');
+  const card = {
+    id: 'card_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
+    title: String(b.title || b.prompt || 'Untitled Task').slice(0, 80),
+    prompt: String(b.prompt || b.title || '').trim(),
+    column: b.column || 'backlog',
+    mode,
+    node,
+    nodes: mode === 'swarm' ? ['main', 'dell', 'laptop'] : [node],
+    cwd: b.cwd && fs.existsSync(b.cwd) ? path.resolve(b.cwd) : config.defaultWorkspace,
+    files: Array.isArray(b.files) ? b.files : [],
+    noThink: b.noThink !== false,
+    worktree: b.worktree !== false,
+    headed: !!b.headed,
+    status: 'idle',
+    createdAt: new Date().toISOString(),
+    startedAt: null,
+    endedAt: null,
+    durationSec: null,
+    exitCode: null,
+    screenshots: [],
+    logs: [],
+  };
+  cards.unshift(card);
+  saveCards();
+  broadcast('card', card);
+  if (b.runNow) runCard(card);
+  return card;
+}
+
+async function getClusterSnapshot(includeRecentCards = true) {
+  const probes = await Promise.all(Object.values(NODES).map(probeNode));
+  const nodes = probes.map(p => ({
+    id: p.id,
+    gpu: p.gpu,
+    model: p.vision ? 'workbench-vision' : p.model,
+    status: !p.online ? 'offline' : (p.busy ? 'busy' : 'idle'),
+    pingMs: p.pingMs,
+    vision: !!p.vision,
+  }));
+  const recentCards = includeRecentCards
+    ? cards.slice(0, 10).map(c => ({
+        id: c.id,
+        title: c.title,
+        mode: c.mode,
+        node: c.node,
+        nodes: c.nodes,
+        status: c.status,
+        column: c.column,
+        files: c.files,
+        durationSec: c.durationSec,
+        lastLogs: (c.logs || []).slice(-3).map(l => `[${l.ch}] ${l.text.slice(0, 140)}`),
+      }))
+    : undefined;
+  return { nodes, activeWorkers: activeProcs.size, recentCards };
 }
 
 // ---- GPU Probing & OpenAI Routing ----
@@ -561,34 +623,12 @@ const server = http.createServer(async (req, res) => {
       };
       projects.unshift(proj);
       saveProjects();
-personalization = loadJson(PERSONALIZATION_FILE, {
-  enabled: true,
-  nickname: '',
-  aboutUser: 'I build local AI systems and games on a 3-GPU Windows/Ubuntu cluster.',
-  preset: 'balanced',
-  customInstructions: 'Be clear, practical, and natural. Keep spoken responses concise and conversational.',
-  voiceId: 'af_heart',
-  speechSpeed: 1.0,
-  autoSpeakInChat: false,
-});
-savePersonalization();
       return sendJson(res, 200, { project: proj, projects });
     }
     if (req.method === 'DELETE' && pathname.startsWith('/api/projects/')) {
       const id = pathname.split('/')[3];
       projects = projects.filter(p => p.id !== id);
       saveProjects();
-personalization = loadJson(PERSONALIZATION_FILE, {
-  enabled: true,
-  nickname: '',
-  aboutUser: 'I build local AI systems and games on a 3-GPU Windows/Ubuntu cluster.',
-  preset: 'balanced',
-  customInstructions: 'Be clear, practical, and natural. Keep spoken responses concise and conversational.',
-  voiceId: 'af_heart',
-  speechSpeed: 1.0,
-  autoSpeakInChat: false,
-});
-savePersonalization();
       return sendJson(res, 200, { ok: true, projects });
     }
     if (req.method === 'POST' && pathname === '/api/projects/pick-folder') {
@@ -771,6 +811,8 @@ savePersonalization();
         resolveTarget,
         hasImageContent,
         defaultWorkspace: config.defaultWorkspace,
+        createAndRunCard,
+        getClusterSnapshot,
       });
     }
 

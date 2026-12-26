@@ -8,7 +8,65 @@ const { visionInspect } = require('./engine/Vision-Tool.cjs');
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'release', '.wb-snapshots', '.wb-worktrees', '.electron-stage']);
 
+const SYNDICATE_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'delegate_node',
+      description: 'Dispatch an autonomous background coding/research worker card directly to a specific GPU node on the local 3-GPU cluster (main = RTX 3080, dell = RTX 2070, laptop = RTX 2070 Max-Q). Call this multiple times in parallel to assign disjoint files to main, dell, and laptop simultaneously.',
+      parameters: {
+        type: 'object',
+        properties: {
+          node: { type: 'string', enum: ['main', 'dell', 'laptop'], description: 'Target GPU node to run this worker' },
+          title: { type: 'string', description: 'Short card title (<= 72 chars)' },
+          prompt: { type: 'string', description: 'Clear, complete task instructions and acceptance criteria for this worker' },
+          files: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Relative file paths this node owns (enforces strict file ownership so parallel nodes never conflict)',
+          },
+        },
+        required: ['node', 'title', 'prompt'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'dispatch_swarm',
+      description: 'Launch a coordinated 3-GPU Syndicate Swarm card (Main + Dell + Laptop working together with automatic planning, isolated git worktrees, and merge) on the Kanban board.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Short swarm card title' },
+          prompt: { type: 'string', description: 'Full multi-part goal for the 3-GPU swarm' },
+          files: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional relevant relative file paths to focus on',
+          },
+        },
+        required: ['title', 'prompt'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'check_cluster_status',
+      description: 'Check live online/idle/busy status of all 3 local GPUs (main, dell, laptop) and active/recent Kanban worker cards + logs.',
+      parameters: {
+        type: 'object',
+        properties: {
+          includeRecentCards: { type: 'boolean', description: 'Include recent Kanban cards and their latest log lines (default true)' },
+        },
+      },
+    },
+  },
+];
+
 const CHAT_TOOLS = [
+  ...SYNDICATE_TOOLS,
   {
     type: 'function',
     function: {
@@ -147,9 +205,83 @@ function listDirRecursive(root, maxFiles = 120) {
   return out;
 }
 
-async function executeTool(name, args, cwd) {
+async function executeTool(name, args, cwd, hooks = {}) {
   const t0 = Date.now();
   try {
+    if (name === 'delegate_node') {
+      if (!hooks.createAndRunCard) return { ok: false, output: 'Delegation hook unavailable.', ms: Date.now() - t0 };
+      const node = ['main', 'dell', 'laptop'].includes(String(args?.node || '').toLowerCase())
+        ? String(args.node).toLowerCase()
+        : 'main';
+      const title = String(args?.title || `${node.toUpperCase()} task`).slice(0, 80);
+      const prompt = String(args?.prompt || '').trim();
+      if (!prompt) return { ok: false, output: 'Missing prompt for delegate_node.', ms: Date.now() - t0 };
+      const files = Array.isArray(args?.files) ? args.files.map(String).filter(Boolean) : [];
+      const card = hooks.createAndRunCard({
+        title,
+        prompt,
+        mode: 'coder',
+        node,
+        cwd,
+        files,
+        noThink: true,
+        runNow: true,
+      });
+      return {
+        ok: true,
+        cardId: card.id,
+        output: JSON.stringify({
+          dispatched: true,
+          cardId: card.id,
+          node: card.node,
+          status: card.status,
+          title: card.title,
+          files: card.files,
+          cwd: card.cwd,
+        }, null, 2),
+        ms: Date.now() - t0,
+      };
+    }
+
+    if (name === 'dispatch_swarm') {
+      if (!hooks.createAndRunCard) return { ok: false, output: 'Swarm hook unavailable.', ms: Date.now() - t0 };
+      const title = String(args?.title || '3-GPU Syndicate Swarm').slice(0, 80);
+      const prompt = String(args?.prompt || '').trim();
+      if (!prompt) return { ok: false, output: 'Missing prompt for dispatch_swarm.', ms: Date.now() - t0 };
+      const files = Array.isArray(args?.files) ? args.files.map(String).filter(Boolean) : [];
+      const card = hooks.createAndRunCard({
+        title,
+        prompt,
+        mode: 'swarm',
+        node: 'auto',
+        cwd,
+        files,
+        noThink: true,
+        worktree: true,
+        runNow: true,
+      });
+      return {
+        ok: true,
+        cardId: card.id,
+        output: JSON.stringify({
+          dispatched: true,
+          cardId: card.id,
+          mode: 'swarm',
+          nodes: ['main', 'dell', 'laptop'],
+          status: card.status,
+          title: card.title,
+          cwd: card.cwd,
+        }, null, 2),
+        ms: Date.now() - t0,
+      };
+    }
+
+    if (name === 'check_cluster_status') {
+      if (!hooks.getClusterSnapshot) return { ok: false, output: 'Cluster status hook unavailable.', ms: Date.now() - t0 };
+      const snap = await hooks.getClusterSnapshot(args?.includeRecentCards !== false);
+      return { ok: true, output: JSON.stringify(snap, null, 2), ms: Date.now() - t0 };
+    }
+
     if (name === 'list_files') {
       const target = safeResolve(cwd, args?.dir || '.');
       if (!fs.existsSync(target)) return { ok: false, output: `Directory not found: ${args?.dir || '.'}`, ms: Date.now() - t0 };
@@ -298,7 +430,7 @@ function createThinkSplitter(onThink, onContent) {
   return { pushContent, flush };
 }
 
-async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageContent, defaultWorkspace }) {
+async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageContent, defaultWorkspace, createAndRunCard, getClusterSnapshot }) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -324,20 +456,42 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
     const cwd = body.cwd && fs.existsSync(body.cwd) ? path.resolve(body.cwd) : defaultWorkspace;
     const enableThinking = !!body.enableThinking;
     const enableTools = !!body.enableTools && !isVision;
-    const maxTurns = enableTools ? Math.min(10, Math.max(1, Number(body.maxTurns) || 8)) : 1;
+    const enableDelegation = (body.enableDelegation !== false) && !isVision;
+    const activeTools = enableTools ? CHAT_TOOLS : (enableDelegation ? SYNDICATE_TOOLS : []);
+    const hasAnyTools = activeTools.length > 0;
+    const maxTurns = hasAnyTools ? Math.min(10, Math.max(1, Number(body.maxTurns) || 8)) : 1;
 
     sendEv('meta', {
       node: target.id,
       model: target.model,
       gpu: target.gpu,
       vision: isVision,
-      toolsEnabled: enableTools,
+      toolsEnabled: hasAnyTools,
       thinkingEnabled: enableThinking,
     });
 
     const conv = Array.isArray(body.messages) ? body.messages.map(m => ({ ...m })) : [];
-    if (enableTools && conv.length > 0 && conv[0].role === 'system') {
-      conv[0].content += `\n\nLOCAL TOOLS ENABLED (cwd: ${cwd}): You may call list_files, read_file, search_text, patch_file, write_file, run_cmd, or vision_inspect when inspecting files, checking code, or taking actions. Only call tools when helpful; otherwise answer directly.`;
+    const clusterBlock = [
+      `MULTI-GPU SYNDICATE ORCHESTRATOR (cwd: ${cwd}):`,
+      'You are Distragent, the lead orchestrator of a REAL 3-GPU local cluster with 3 independent worker nodes:',
+      '- main: HP Omen RTX 3080 10GB (workbench-code — lead coding & physics/core systems)',
+      '- dell: Dell OptiPlex RTX 2070 8GB (workbench-review — parallel coding, AI/logic fixes & code review)',
+      '- laptop: Razer Blade RTX 2070 Max-Q 8GB (workbench-research / workbench-vision — parallel coding, audio/research & VLM vision QA)',
+      'CRITICAL DELEGATION RULE: You DO have real multi-node delegation tools (`delegate_node`, `dispatch_swarm`, `check_cluster_status`). NEVER claim you are a single AI or that you cannot delegate across nodes!',
+      'When the user asks you to work with all nodes, split work across the cluster, or delegate tasks:',
+      '1. Immediately call `delegate_node` in parallel (once per GPU: `main`, `dell`, `laptop`, assigning disjoint `files` to each so they never conflict) OR call `dispatch_swarm` for a unified 3-GPU swarm.',
+      '2. After the tool calls succeed, concisely report the exact card IDs, assigned GPU nodes, and files so the user can watch them live on the Kanban board.',
+    ].join('\n');
+
+    if (hasAnyTools) {
+      const toolNote = enableTools
+        ? `${clusterBlock}\nYou also have direct workspace tools: list_files, read_file, search_text, patch_file, write_file, run_cmd, vision_inspect.`
+        : clusterBlock;
+      if (conv.length > 0 && conv[0].role === 'system') {
+        conv[0].content += `\n\n${toolNote}`;
+      } else {
+        conv.unshift({ role: 'system', content: toolNote });
+      }
     }
 
     let totalThinkMs = 0;
@@ -355,8 +509,8 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
         max_tokens: body.max_tokens ?? (enableThinking ? 4096 : 2048),
         chat_template_kwargs: { enable_thinking: enableThinking },
       };
-      if (enableTools) {
-        upstreamBody.tools = CHAT_TOOLS;
+      if (hasAnyTools) {
+        upstreamBody.tools = activeTools;
         upstreamBody.tool_choice = 'auto';
       }
 
@@ -439,7 +593,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       if (thinkStartedAt && thinkEndedAt) totalThinkMs += Math.max(100, thinkEndedAt - thinkStartedAt);
 
       const toolCalls = Array.from(toolMap.values()).filter(t => t.name);
-      if (!enableTools || toolCalls.length === 0) {
+      if (!hasAnyTools || toolCalls.length === 0) {
         break;
       }
 
@@ -461,11 +615,12 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
         try { parsedArgs = tc.arguments ? JSON.parse(tc.arguments) : {}; } catch { parsedArgs = { raw: tc.arguments }; }
 
         sendEv('tool_start', { id: tc.id, name: tc.name, args: parsedArgs });
-        const result = await executeTool(tc.name, parsedArgs, cwd);
+        const result = await executeTool(tc.name, parsedArgs, cwd, { createAndRunCard, getClusterSnapshot });
         sendEv('tool_result', {
           id: tc.id,
           name: tc.name,
           ok: result.ok,
+          cardId: result.cardId || null,
           output: result.output,
           ms: result.ms,
         });

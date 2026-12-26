@@ -60,6 +60,12 @@ function ThinkingBlock({ reasoning, thinkingMs, isThinkingNow, defaultOpen }) {
 
 function summarizeToolArgs(name, args) {
   if (!args || typeof args !== 'object') return '';
+  if (name === 'delegate_node') {
+    const n = args.node ? `[${String(args.node).toUpperCase()}] ` : '';
+    const f = Array.isArray(args.files) && args.files.length ? ` (${args.files.join(', ')})` : '';
+    return `${n}${args.title || ''}${f}`.trim();
+  }
+  if (name === 'dispatch_swarm') return `[3-GPU SWARM] ${args.title || ''}`.trim();
   if (args.path) return args.path + (args.startLine ? `:${args.startLine}${args.endLine ? '-' + args.endLine : ''}` : '');
   if (args.command) return args.command;
   if (args.query) return `"${args.query}"`;
@@ -69,7 +75,7 @@ function summarizeToolArgs(name, args) {
   return s === '{}' ? '' : s.slice(0, 70);
 }
 
-function ToolCallCard({ tc, defaultOpen }) {
+function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard }) {
   const [open, setOpen] = useState(!!defaultOpen);
   useEffect(() => { if (defaultOpen) setOpen(true); }, [defaultOpen]);
 
@@ -79,12 +85,12 @@ function ToolCallCard({ tc, defaultOpen }) {
 
   return (
     <div className="mb-2 rounded-xl bg-[#171717] border border-white/[0.08] overflow-hidden">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-white/[0.03] transition cursor-pointer"
-      >
-        <div className="flex items-center gap-2 min-w-0">
+      <div className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-white/[0.03] transition">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+        >
           {running ? (
             <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
           ) : failed ? (
@@ -95,12 +101,23 @@ function ToolCallCard({ tc, defaultOpen }) {
           <Terminal className="w-3 h-3 text-[#8e8e8e] shrink-0" />
           <span className="font-mono font-semibold text-[#ececec] shrink-0">{tc.name}</span>
           {summary && <span className="font-mono text-[11.5px] text-[#8e8e8e] truncate">{summary}</span>}
-        </div>
+        </button>
         <div className="flex items-center gap-2 shrink-0">
+          {tc.cardId && onOpenKanbanCard && (
+            <button
+              type="button"
+              onClick={() => onOpenKanbanCard(tc.cardId)}
+              className="px-2 py-0.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10.5px] font-medium text-emerald-200 flex items-center gap-1 cursor-pointer"
+            >
+              <KanbanSquare className="w-3 h-3" /> Watch Live
+            </button>
+          )}
           {tc.ms != null && <span className="text-[10.5px] font-mono text-[#7a7a7a]">{tc.ms}ms</span>}
-          {open ? <ChevronDown className="w-3.5 h-3.5 text-[#8e8e8e]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#8e8e8e]" />}
+          <button type="button" onClick={() => setOpen((v) => !v)} className="cursor-pointer">
+            {open ? <ChevronDown className="w-3.5 h-3.5 text-[#8e8e8e]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#8e8e8e]" />}
+          </button>
         </div>
-      </button>
+      </div>
       {open && (
         <div className="px-3 pb-2.5 pt-2 border-t border-white/[0.06] space-y-2 text-[11.5px] font-mono">
           <div>
@@ -174,6 +191,7 @@ export default function ChatView({
   onUpdateChat,
   agents,
   onCreateKanbanAndRun,
+  onOpenKanbanCard,
 }) {
   const [model, setModel] = useState('workbench-auto');
   const [modelOpen, setModelOpen] = useState(false);
@@ -386,6 +404,7 @@ export default function ChatView({
       cwd: activeProject?.path || undefined,
       enableThinking: !fastMode && !isVoice,
       enableTools: toolsEnabled && !isVoice && !attachedImg,
+      enableDelegation: !attachedImg,
       temperature: isVoice ? 0.45 : (!fastMode ? 0.4 : 0.25),
       max_tokens: isVoice ? 512 : (!fastMode ? 4096 : 2048),
     };
@@ -472,7 +491,7 @@ export default function ChatView({
             pushState(false);
           } else if (curEvent === 'tool_result') {
             toolCalls = toolCalls.map((t) => (
-              t.id === j.id ? { ...t, status: 'done', ok: j.ok, output: j.output, ms: j.ms } : t
+              t.id === j.id ? { ...t, status: 'done', ok: j.ok, cardId: j.cardId || null, output: j.output, ms: j.ms } : t
             ));
             pushState(false);
           } else if (curEvent === 'done') {
@@ -878,7 +897,12 @@ export default function ChatView({
                       {m.toolCalls?.length > 0 && (
                         <div className="mb-2.5">
                           {m.toolCalls.map((tc) => (
-                            <ToolCallCard key={tc.id} tc={tc} defaultOpen={expandAllActivity} />
+                            <ToolCallCard
+                              key={tc.id}
+                              tc={tc}
+                              defaultOpen={expandAllActivity}
+                              onOpenKanbanCard={onOpenKanbanCard}
+                            />
                           ))}
                         </div>
                       )}
