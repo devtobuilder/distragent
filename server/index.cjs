@@ -975,13 +975,15 @@ const server = http.createServer(async (req, res) => {
           ].filter(Boolean).join('\n');
         }).join('\n\n');
 
+        const dispatchedNodeNames = [...new Set(matched.map(c => String(c.node || 'auto').toUpperCase()))].join(', ');
         const sys = [
           'You are Distragent, the lead orchestrator of a 3-GPU local cluster.',
-          'All delegated worker nodes have now finished running.',
+          `All ${matched.length} delegated worker card(s) from this turn (${dispatchedNodeNames}) have now finished running.`,
           'Write a crisp, deterministic final wrap-up report for the user:',
-          '1. Summarize concretely what each GPU node (Main, Dell, Laptop) changed or verified based on its actual worker output.',
-          '2. Clearly flag any node that failed or hit a warning with its exact reason.',
-          '3. Conclude with a clear next step (e.g. how to test or what to do next). Be concise and factual.',
+          `1. Report ONLY on the ${matched.length} card(s) listed below (${dispatchedNodeNames}). NEVER say other cluster nodes "returned no output" or "failed" if they were not dispatched in this batch!`,
+          '2. Summarize concretely what each listed card changed or verified based on its actual worker output.',
+          '3. Clearly flag any listed card that exited non-zero (failed) with its exact reason.',
+          '4. Conclude with a clear, practical next step (e.g. ready to test!). Be concise and factual.',
         ].join('\n');
 
         const userMsg = `Original user goal:\n${b.originalPrompt || '(see delegated tasks)'}\n\nCompleted GPU Worker Reports:\n\n${reports}`;
