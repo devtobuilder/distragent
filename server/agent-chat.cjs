@@ -3,9 +3,18 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { execSync } = require('node:child_process');
+const { execSync, execFileSync } = require('node:child_process');
 const { visionInspect } = require('./engine/Vision-Tool.cjs');
 const { verifyProject, VERIFY_TOOL_SCHEMA } = require('./engine/Verify-Project.cjs');
+const { BrowserSession, BROWSER_TOOL_SCHEMAS } = require('./engine/Browser-Tool.cjs');
+const {
+  generate3dGlb,
+  generateSfxWav,
+  generateVoiceAsset,
+  generateTexturePng,
+  CREATIVE_TOOL_SCHEMAS,
+} = require('./engine/Creative-Tools.cjs');
+const skills = require('./skills.cjs');
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'release', '.wb-snapshots', '.wb-worktrees', '.electron-stage']);
 
@@ -172,6 +181,36 @@ const CHAT_TOOLS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: 'Fetch a URL and extract clean readable text/markdown (docs, MDN, GitHub README, API references).',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'HTTP/HTTPS URL to read' },
+        },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'git_diff',
+      description: 'Inspect git status and recent code diff inside the focused project folder.',
+      parameters: {
+        type: 'object',
+        properties: {
+          file: { type: 'string', description: 'Optional relative file path to diff' },
+        },
+      },
+    },
+  },
+  ...skills.SKILL_TOOL_SCHEMAS,
+  ...CREATIVE_TOOL_SCHEMAS,
+  ...BROWSER_TOOL_SCHEMAS,
   VERIFY_TOOL_SCHEMA,
   {
     type: 'function',
@@ -324,6 +363,21 @@ async function executeTool(name, args, cwd, hooks = {}) {
       const target = safeResolve(cwd, args?.dir || '.');
       const query = String(args?.query || '').trim();
       if (!query) return { ok: false, output: 'Missing query', ms: Date.now() - t0 };
+      const rgBin = skills.getToolBinPath('rg.exe');
+      if (rgBin) {
+        try {
+          const out = execFileSync(rgBin, ['-n', '-i', '--max-count', '5', '--max-filesize', '500K', '--glob', '!node_modules', '--glob', '!dist', '--glob', '!release', '--', query, target], {
+            encoding: 'utf8',
+            timeout: 8000,
+            maxBuffer: 1024 * 1024,
+            windowsHide: true,
+          });
+          const lines = out.trim().split(/\r?\n/).slice(0, 60).map(l => l.replace(target + path.sep, '').replace(/\\/g, '/'));
+          return { ok: true, output: lines.join('\n') || `No matches for "${query}"`, ms: Date.now() - t0 };
+        } catch (rgErr) {
+          if (rgErr.status === 1) return { ok: true, output: `No matches for "${query}"`, ms: Date.now() - t0 };
+        }
+      }
       let rx;
       try { rx = new RegExp(query, 'i'); } catch { rx = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); }
       const hits = [];
@@ -391,11 +445,7 @@ async function executeTool(name, args, cwd, hooks = {}) {
     if (name === 'run_cmd') {
       const command = String(args?.command || '').trim();
       if (!command) return { ok: false, output: 'Missing command', ms: Date.now() - t0 };
-      const extraDirs = [
-        path.dirname(process.execPath),
-        path.join(process.env.APPDATA || '', 'fnm', 'aliases', 'default'),
-        path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'git-2.56.1+1-win32-x64', 'bin'),
-      ].filter((d) => d && fs.existsSync(d));
+      const extraDirs = skills.getExtraToolPaths();
       const curPath = process.env.PATH || process.env.Path || '';
       const mergedPath = [...new Set([...extraDirs, ...curPath.split(';').filter(Boolean)])].join(';');
       try {
@@ -412,6 +462,77 @@ async function executeTool(name, args, cwd, hooks = {}) {
       } catch (err) {
         const combined = [err.stdout, err.stderr, err.message].filter(Boolean).join('\n').slice(0, 6000);
         return { ok: false, output: combined || 'Command failed', ms: Date.now() - t0 };
+      }
+    }
+
+    if (name === 'load_skill') {
+      const r = skills.loadSkillContent(args?.name);
+      return { ok: r.ok, output: r.output, ms: Date.now() - t0 };
+    }
+
+    if (name === 'generate_3d_glb') {
+      const r = generate3dGlb(cwd, args || {});
+      return { ok: true, output: JSON.stringify(r, null, 2), ms: Date.now() - t0 };
+    }
+    if (name === 'generate_sfx_wav') {
+      const r = generateSfxWav(cwd, args || {});
+      return { ok: true, output: JSON.stringify(r, null, 2), ms: Date.now() - t0 };
+    }
+    if (name === 'generate_voice_asset') {
+      const r = await generateVoiceAsset(cwd, args || {});
+      return { ok: true, output: JSON.stringify(r, null, 2), ms: Date.now() - t0 };
+    }
+    if (name === 'generate_texture_png') {
+      const r = generateTexturePng(cwd, args || {});
+      return { ok: true, output: JSON.stringify(r, null, 2), ms: Date.now() - t0 };
+    }
+
+    if (name.startsWith('browser_')) {
+      if (!hooks.browserState) hooks.browserState = {};
+      if (!hooks.browserState.session) hooks.browserState.session = new BrowserSession(cwd, false);
+      const bs = hooks.browserState.session;
+      let out = '';
+      if (name === 'browser_open') out = await bs.open(args || {});
+      else if (name === 'browser_snapshot') out = await bs.snapshot();
+      else if (name === 'browser_act') out = await bs.act(args || {});
+      else if (name === 'browser_eval') out = await bs.evalJs(args || {});
+      else if (name === 'browser_screenshot') out = await bs.screenshot(args || {});
+      else if (name === 'browser_close') { out = await bs.close(); hooks.browserState.session = null; }
+      return { ok: true, output: String(out).slice(0, 8000), ms: Date.now() - t0 };
+    }
+
+    if (name === 'web_fetch') {
+      const url = String(args?.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) return { ok: false, output: 'URL must start with http:// or https://', ms: Date.now() - t0 };
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Distragent/1.0' },
+        signal: AbortSignal.timeout(12000),
+      });
+      const html = await res.text();
+      const text = html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, '\n')
+        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim()
+        .slice(0, 10000);
+      return { ok: res.ok, output: text || `(empty body, HTTP ${res.status})`, ms: Date.now() - t0 };
+    }
+
+    if (name === 'git_diff') {
+      const extraDirs = skills.getExtraToolPaths();
+      const curPath = process.env.PATH || process.env.Path || '';
+      const mergedPath = [...new Set([...extraDirs, ...curPath.split(';').filter(Boolean)])].join(';');
+      const env = { ...process.env, PATH: mergedPath, Path: mergedPath };
+      try {
+        const st = execSync('git status --short', { cwd, env, encoding: 'utf8', timeout: 8000, windowsHide: true });
+        const diffCmd = args?.file ? `git diff -- "${String(args.file).replace(/"/g, '')}"` : 'git diff --stat';
+        const df = execSync(diffCmd, { cwd, env, encoding: 'utf8', timeout: 8000, windowsHide: true });
+        return { ok: true, output: `STATUS:\n${st || '(clean)'}\nDIFF:\n${(df || '(no unstaged diff)').slice(0, 7000)}`, ms: Date.now() - t0 };
+      } catch (e) {
+        return { ok: false, output: (e.stderr || e.message || 'git failed').toString().slice(0, 1000), ms: Date.now() - t0 };
       }
     }
 
@@ -573,9 +694,10 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       '5. Be action-oriented: batch related `read_file` calls in parallel (1-2 turns max), then IMMEDIATELY apply fixes with `patch_file` or dispatch workers with `delegate_node`. NEVER stop after only reading files.',
     ].join('\n');
 
+    const skillsIndex = skills.buildSkillsPromptIndex();
     if (hasAnyTools) {
       const toolNote = enableTools
-        ? `${clusterBlock}\nYou also have direct workspace tools: list_files, read_file, search_text, patch_file, write_file, run_cmd, web_search, verify_project, vision_inspect. Always call verify_project after direct code edits to catch real runtime/browser errors.`
+        ? `${clusterBlock}\n\nYou also have direct workspace, creative & QA tools: list_files, read_file, search_text (ripgrep), patch_file, write_file, run_cmd (node/npm/git/rg/fd/ruff), git_diff, web_search, web_fetch, verify_project, browser_*, vision_inspect, load_skill, generate_3d_glb (binary .glb 3D models), generate_sfx_wav (game SFX .wav), generate_voice_asset (Kokoro-82M neural voiceovers), and generate_texture_png (tileable game textures). Always call verify_project after direct code edits.${skillsIndex ? `\n\n${skillsIndex}` : ''}`
         : clusterBlock;
       if (conv.length > 0 && conv[0].role === 'system') {
         conv[0].content += `\n\n${toolNote}`;
@@ -591,6 +713,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
     let emittedAnyContent = false;
     let needsClosingSummary = false;
     const dispatchedSummary = [];
+    const browserState = {};
     const MAX_THINK_CHARS = Number(body.maxThinkChars) || 2600;
 
     for (let turn = 0; turn < maxTurns; turn++) {
@@ -800,7 +923,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       for (const { tc, parsed } of validCalls) {
         if (closed) break;
         sendEv('tool_start', { id: tc.id, name: tc.name, args: parsed });
-        const result = await executeTool(tc.name, parsed, cwd, { createAndRunCard, getClusterSnapshot });
+        const result = await executeTool(tc.name, parsed, cwd, { createAndRunCard, getClusterSnapshot, browserState });
         if (result.ok && result.cardId) {
           dispatchedCardThisTurn = true;
           dispatchedSummary.push({
@@ -907,6 +1030,9 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       }
     }
 
+    if (browserState.session) {
+      await browserState.session.close().catch(() => {});
+    }
     sendEv('done', { node: target.id, thinkingMs: totalThinkMs, turns: turnsUsed });
   } catch (err) {
     if (err.name !== 'AbortError') {

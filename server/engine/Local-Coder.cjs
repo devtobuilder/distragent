@@ -22,6 +22,14 @@ const { buildRepoMap } = require('./Repo-Map.cjs');
 const { BrowserSession, BROWSER_TOOL_SCHEMAS } = require('./Browser-Tool.cjs');
 const { visionInspect, VISION_TOOL_SCHEMA } = require('./Vision-Tool.cjs');
 const { verifyProject, VERIFY_TOOL_SCHEMA } = require('./Verify-Project.cjs');
+const {
+  generate3dGlb,
+  generateSfxWav,
+  generateVoiceAsset,
+  generateTexturePng,
+  CREATIVE_TOOL_SCHEMAS,
+} = require('./Creative-Tools.cjs');
+const skills = require('../skills.cjs');
 
 const NODES = {
   main:   { port: 18080, model: 'workbench-code',     label: 'MAIN (RTX 3080)' },
@@ -204,6 +212,20 @@ const TOOLS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: 'Fetch a URL and return clean readable text (docs, MDN, GitHub README).',
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string', description: 'HTTP/HTTPS URL' } },
+        required: ['url'],
+      },
+    },
+  },
+  ...skills.SKILL_TOOL_SCHEMAS,
+  ...CREATIVE_TOOL_SCHEMAS,
   VERIFY_TOOL_SCHEMA,
 ];
 
@@ -218,6 +240,32 @@ async function executeTool(name, args, cwd, ctx = {}) {
     return ctx.allowedFiles.some(a => path.resolve(cwd, a).toLowerCase() === norm);
   };
   try {
+    if (name === 'load_skill') {
+      const r = skills.loadSkillContent(args.name);
+      return r.output;
+    }
+    if (name === 'generate_3d_glb') {
+      return JSON.stringify(generate3dGlb(cwd, args || {}), null, 2);
+    }
+    if (name === 'generate_sfx_wav') {
+      return JSON.stringify(generateSfxWav(cwd, args || {}), null, 2);
+    }
+    if (name === 'generate_voice_asset') {
+      return JSON.stringify(await generateVoiceAsset(cwd, args || {}), null, 2);
+    }
+    if (name === 'generate_texture_png') {
+      return JSON.stringify(generateTexturePng(cwd, args || {}), null, 2);
+    }
+    if (name === 'web_fetch') {
+      const url = String(args.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) return 'ERROR: URL must start with http:// or https://';
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) LocalCoder/1.0' },
+        signal: AbortSignal.timeout(12000),
+      });
+      const html = await res.text();
+      return html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, '\n').replace(/\s+/g, ' ').trim().slice(0, 8000);
+    }
     if (name === 'verify_project') {
       const r = verifyProject(cwd);
       return `${r.ok ? 'VERIFY PASS' : 'VERIFY FAIL'} (${r.kind}): ${r.summary}\n${r.details}`;
@@ -494,6 +542,8 @@ function buildSystemPrompt(cwd, opts = {}) {
   if (opts.allowedFiles && opts.allowedFiles.length > 0) {
     parts.push(`- STRICT FILE OWNERSHIP: You may ONLY modify these files: ${opts.allowedFiles.join(', ')}`);
   }
+  const skillIdx = skills.buildSkillsPromptIndex();
+  if (skillIdx) parts.push('\n' + skillIdx);
   if (opts.repoMap) {
     try {
       const rmap = buildRepoMap(cwd, 2000);

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { Menu, Sparkles, SlidersHorizontal } from 'lucide-react';
 import { api } from './lib/api.js';
 import LoginScreen from './components/LoginScreen.jsx';
 import Sidebar from './components/Sidebar.jsx';
@@ -16,6 +17,7 @@ function makeEmptyChat(projectId = null) {
 export default function App() {
   const [authInfo, setAuthInfo] = useState(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [activeView, setActiveView] = useState('chat');
   const [projects, setProjects] = useState([]);
   const [activeProjectId, setActiveProjectId] = useState(null);
@@ -236,75 +238,116 @@ export default function App() {
     setAuthInfo({ ...authInfo, authenticated: false });
   }
 
+  const onlineCount = agents.filter((a) => a.status !== 'offline').length;
+  const viewTitles = {
+    kanban: 'Kanban Board',
+    agents: 'Cluster & Agents',
+    browser: 'Browser & Vision',
+    workspace: 'Skills, Tools & Remote',
+  };
+
   return (
-    <div className="h-screen w-screen flex bg-[#212121] text-[#ececec] overflow-hidden">
+    <div className="h-[100dvh] w-full flex bg-[#212121] text-[#ececec] overflow-hidden">
       <Sidebar
         collapsed={collapsed}
         onToggleCollapse={() => setCollapsed(!collapsed)}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
         activeView={activeView}
-        onSelectView={setActiveView}
+        onSelectView={(v) => { setActiveView(v); setMobileNavOpen(false); }}
         projects={projects}
         activeProject={activeProject}
-        onSelectProject={handleSelectProject}
+        onSelectProject={(p) => { handleSelectProject(p); setMobileNavOpen(false); }}
         onProjectsChanged={handleProjectsChanged}
         chats={chats}
         activeChatId={activeChatId}
-        onNewChat={handleNewChat}
-        onSelectChat={setActiveChatId}
+        onNewChat={() => { handleNewChat(); setMobileNavOpen(false); }}
+        onSelectChat={(id) => { setActiveChatId(id); setMobileNavOpen(false); }}
         onDeleteChat={handleDeleteChat}
         agents={agents}
         runningCount={runningCount}
-        onOpenSecurity={() => setActiveView('workspace')}
-        onOpenPersonalization={() => setPersonaOpen(true)}
+        onOpenSecurity={() => { setActiveView('workspace'); setMobileNavOpen(false); }}
+        onOpenPersonalization={() => { setPersonaOpen(true); setMobileNavOpen(false); }}
       />
 
-      <main className="flex-1 min-w-0 h-full overflow-hidden">
-        {activeView === 'chat' && (
-          <ChatView
-            chat={activeChat}
-            activeProject={activeProject}
-            personalization={personalization}
-            voiceStatus={voiceStatus}
-            onSavePersonalization={handleSavePersonalization}
-            onOpenPersonalization={() => setPersonaOpen(true)}
-            onUpdateChat={handleUpdateChat}
-            agents={agents}
-            cards={cards}
-            onRefreshCards={refreshCards}
-            onCreateKanbanAndRun={handleCreateKanbanAndRun}
-            onOpenKanbanCard={(id) => { setSelectedCardId(id); setActiveView('kanban'); }}
-          />
+      <main className="flex-1 min-w-0 h-full overflow-hidden flex flex-col">
+        {activeView !== 'chat' && (
+          <div className="md:hidden h-13 px-3 border-b border-white/[0.07] bg-[#171717] flex items-center justify-between shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open menu"
+                className="p-2 rounded-xl text-[#b4b4b4] hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              <span className="text-sm font-semibold text-white truncate">{viewTitles[activeView] || 'Distragent'}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="px-2 py-0.5 rounded-full bg-[#242424] border border-white/[0.06] text-[11px] text-[#c4c4c4] flex items-center gap-1.5">
+                <span className={`w-2 h-2 rounded-full ${onlineCount > 0 ? 'bg-emerald-400' : 'bg-red-400'}`} />
+                {onlineCount}/{agents.length || 3}
+              </span>
+              <button
+                onClick={() => setPersonaOpen(true)}
+                aria-label="Personalization & Voice"
+                className="p-2 rounded-xl text-[#b4b4b4] hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              >
+                <SlidersHorizontal className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
         )}
-        {activeView === 'kanban' && (
-          <KanbanView
-            cards={cards}
-            cwd={cwd}
-            onChangeCwd={setCwd}
-            onRefreshCards={refreshCards}
-            selectedCardId={selectedCardId}
-            onSelectCard={setSelectedCardId}
-            onInspectScreenshot={handleInspectScreenshot}
-          />
-        )}
-        {activeView === 'agents' && (
-          <AgentsView
-            agents={agents}
-            cards={cards}
-            onSelectCard={(id) => { setSelectedCardId(id); setActiveView('kanban'); }}
-          />
-        )}
-        {activeView === 'browser' && (
-          <VisionBrowserView cwd={cwd} onLaunchBrowse={handleCreateKanbanAndRun} />
-        )}
-        {activeView === 'workspace' && (
-          <WorkspaceView
-            cwd={cwd}
-            onChangeCwd={setCwd}
-            authInfo={authInfo}
-            onRefreshAuth={loadAuth}
-            onLogout={handleLogout}
-          />
-        )}
+
+        <div className="flex-1 min-h-0 overflow-hidden">
+          {activeView === 'chat' && (
+            <ChatView
+              chat={activeChat}
+              activeProject={activeProject}
+              personalization={personalization}
+              voiceStatus={voiceStatus}
+              onSavePersonalization={handleSavePersonalization}
+              onOpenPersonalization={() => setPersonaOpen(true)}
+              onOpenMobileMenu={() => setMobileNavOpen(true)}
+              onUpdateChat={handleUpdateChat}
+              agents={agents}
+              cards={cards}
+              onRefreshCards={refreshCards}
+              onCreateKanbanAndRun={handleCreateKanbanAndRun}
+              onOpenKanbanCard={(id) => { setSelectedCardId(id); setActiveView('kanban'); }}
+            />
+          )}
+          {activeView === 'kanban' && (
+            <KanbanView
+              cards={cards}
+              cwd={cwd}
+              onChangeCwd={setCwd}
+              onRefreshCards={refreshCards}
+              selectedCardId={selectedCardId}
+              onSelectCard={setSelectedCardId}
+              onInspectScreenshot={handleInspectScreenshot}
+            />
+          )}
+          {activeView === 'agents' && (
+            <AgentsView
+              agents={agents}
+              cards={cards}
+              onSelectCard={(id) => { setSelectedCardId(id); setActiveView('kanban'); }}
+            />
+          )}
+          {activeView === 'browser' && (
+            <VisionBrowserView cwd={cwd} onLaunchBrowse={handleCreateKanbanAndRun} />
+          )}
+          {activeView === 'workspace' && (
+            <WorkspaceView
+              cwd={cwd}
+              onChangeCwd={setCwd}
+              authInfo={authInfo}
+              onRefreshAuth={loadAuth}
+              onLogout={handleLogout}
+            />
+          )}
+        </div>
       </main>
 
       <PersonalizationModal

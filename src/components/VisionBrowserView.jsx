@@ -33,17 +33,17 @@ export default function VisionBrowserView({ cwd, onLaunchBrowse }) {
   }
 
   return (
-    <div className="h-full overflow-y-auto bg-[#212121] p-6">
-      <div className="max-w-5xl mx-auto space-y-6">
+    <div className="h-full overflow-y-auto bg-[#212121] p-4 md:p-6">
+      <div className="max-w-5xl mx-auto space-y-5 md:space-y-6">
         <div>
-          <h2 className="text-lg font-semibold text-white tracking-tight">Browser Automation &amp; Local Vision QA</h2>
+          <h2 className="text-base md:text-lg font-semibold text-white tracking-tight">Browser Automation &amp; Local Vision QA</h2>
           <p className="text-xs text-[#8e8e8e] mt-0.5">
             Run Playwright accessibility-tree browser tasks and inspect screenshots locally on Laptop&apos;s Vision GPU
           </p>
         </div>
 
         {/* Browser Launcher */}
-        <div className="rounded-2xl bg-[#171717] border border-white/[0.07] p-5 space-y-3">
+        <div className="rounded-2xl bg-[#171717] border border-white/[0.07] p-4 md:p-5 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Globe className="w-4 h-4 text-[#b4b4b4]" /> Launch Local Browser Agent
           </div>
@@ -61,7 +61,7 @@ export default function VisionBrowserView({ cwd, onLaunchBrowse }) {
               className="md:col-span-2 rounded-xl bg-[#262626] border border-white/[0.08] px-3.5 py-2 text-sm text-white focus:outline-none focus:border-white/25"
             />
           </div>
-          <div className="flex items-center justify-between pt-1">
+          <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
             <label className="flex items-center gap-2 text-xs text-[#b4b4b4] cursor-pointer">
               <input type="checkbox" checked={headed} onChange={(e) => setHeaded(e.target.checked)} />
               Show visible Chromium window (--headed)

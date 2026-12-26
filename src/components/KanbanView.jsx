@@ -61,6 +61,7 @@ export default function KanbanView({
   const [worktree, setWorktree] = useState(true);
   const [headed, setHeaded] = useState(false);
   const [chFilter, setChFilter] = useState('ALL');
+  const [mobileCol, setMobileCol] = useState('running');
   const [undoMsg, setUndoMsg] = useState('');
   const logBoxRef = useRef(null);
   const logPinnedRef = useRef(true);
@@ -123,18 +124,18 @@ export default function KanbanView({
   return (
     <div className="flex flex-col h-full bg-[#212121] relative overflow-hidden">
       {/* Header */}
-      <header className="px-6 py-4 border-b border-white/[0.06] flex items-center justify-between gap-4 flex-wrap shrink-0">
+      <header className="px-4 md:px-6 py-3.5 md:py-4 border-b border-white/[0.06] flex items-center justify-between gap-3 flex-wrap shrink-0">
         <div>
-          <h2 className="text-lg font-semibold text-white tracking-tight">Syndicate Kanban Board</h2>
-          <p className="text-xs text-[#8e8e8e] mt-0.5">
+          <h2 className="text-base md:text-lg font-semibold text-white tracking-tight">Syndicate Kanban Board</h2>
+          <p className="text-xs text-[#8e8e8e] mt-0.5 hidden sm:block">
             Queue, execute, and monitor parallel 3-GPU tasks with isolated worktrees &amp; live sub-agent logs
           </p>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
           <input
             value={cwd}
             onChange={(e) => onChangeCwd(e.target.value)}
-            className="w-56 rounded-xl bg-[#171717] border border-white/[0.08] px-3 py-1.5 text-xs text-[#ececec] focus:outline-none focus:border-white/25"
+            className="flex-1 sm:flex-none sm:w-56 min-w-0 rounded-xl bg-[#171717] border border-white/[0.08] px-3 py-1.5 text-xs text-[#ececec] focus:outline-none focus:border-white/25"
             title="Active workspace directory"
           />
           <button
@@ -164,13 +165,37 @@ export default function KanbanView({
         </div>
       )}
 
-      {/* 4 Kanban Columns */}
-      <div className="flex-1 overflow-x-auto p-6">
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 h-full min-w-[960px]">
+      {/* Mobile Column Switcher Tabs */}
+      <div className="md:hidden px-4 pt-3 flex items-center gap-1.5 overflow-x-auto shrink-0">
+        {COLUMNS.map((col) => {
+          const cnt = cards.filter((c) => (c.column || 'backlog') === col.id).length;
+          const active = mobileCol === col.id;
+          return (
+            <button
+              key={col.id}
+              onClick={() => setMobileCol(col.id)}
+              className={`px-3 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 shrink-0 transition cursor-pointer ${
+                active ? 'bg-white text-[#171717]' : 'bg-[#171717] text-[#b4b4b4] border border-white/[0.06]'
+              }`}
+            >
+              <span className={`w-2 h-2 rounded-full ${col.dot}`} />
+              <span>{col.label}</span>
+              <span className="opacity-70">({cnt})</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 4 Kanban Columns (Tabbed on Mobile, Grid on Desktop) */}
+      <div className="flex-1 overflow-y-auto md:overflow-x-auto p-4 md:p-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 h-full">
           {COLUMNS.map((col) => {
             const colCards = cards.filter((c) => (c.column || 'backlog') === col.id);
             return (
-              <div key={col.id} className="rounded-2xl bg-[#171717] border border-white/[0.06] flex flex-col max-h-full overflow-hidden">
+              <div
+                key={col.id}
+                className={`${mobileCol === col.id ? 'flex' : 'hidden md:flex'} rounded-2xl bg-[#171717] border border-white/[0.06] flex-col max-h-full overflow-hidden`}
+              >
                 <div className="px-4 py-3 border-b border-white/[0.05] flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <span className={`w-2 h-2 rounded-full ${col.dot}`} />

@@ -16,6 +16,7 @@ const { handleAgentChatStream } = require('./agent-chat.cjs');
 const { buildRepoMap, createCheckpoint, listCheckpoints, undoCheckpoint } = require('./engine/Repo-Map.cjs');
 const { visionInspect } = require('./engine/Vision-Tool.cjs');
 const { verifyProject } = require('./engine/Verify-Project.cjs');
+const skills = require('./skills.cjs');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
@@ -158,12 +159,7 @@ function appendCardLog(card, rawLine, fallback) {
 }
 
 function buildWorkerEnv() {
-  const extraDirs = [
-    path.dirname(process.execPath),
-    path.join(process.env.APPDATA || '', 'fnm', 'aliases', 'default'),
-    path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'git-2.56.1+1-win32-x64', 'bin'),
-    path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'node-26.15.1-win32-x64'),
-  ].filter((d) => d && fs.existsSync(d));
+  const extraDirs = skills.getExtraToolPaths();
   const curPath = process.env.PATH || process.env.Path || '';
   const merged = [...new Set([...extraDirs, ...curPath.split(';').filter(Boolean)])].join(';');
   return { ...process.env, PATH: merged, Path: merged };
@@ -902,6 +898,22 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(wav);
       return;
+    }
+
+    // ---- Skills & Installed Power-Tools Management ----
+    if (req.method === 'GET' && pathname === '/api/skills') {
+      return sendJson(res, 200, { skills: skills.listSkills(), tools: skills.getInstalledToolsStatus() });
+    }
+    if (req.method === 'POST' && pathname === '/api/skills') {
+      const b = await readJsonBody(req);
+      const list = skills.saveCustomSkill(b || {});
+      return sendJson(res, 200, { ok: true, skills: list });
+    }
+    if (req.method === 'PATCH' && pathname.startsWith('/api/skills/')) {
+      const id = decodeURIComponent(pathname.split('/')[3] || '');
+      const b = await readJsonBody(req);
+      const list = skills.setSkillEnabled(id, b?.enabled !== false);
+      return sendJson(res, 200, { ok: true, skills: list });
     }
 
     // ---- GPT-Style Personalization Settings ----

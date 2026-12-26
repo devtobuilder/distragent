@@ -5,7 +5,7 @@ import {
   ArrowUp, Square, Plus, ChevronDown, ChevronRight, Sparkles, Copy, Check,
   Eye, Cpu, Rocket, Globe, X, Image as ImageIcon, KanbanSquare,
   FolderOpen, FileCode2, Mic, MicOff, AudioLines, Volume2, SlidersHorizontal, Loader2,
-  Brain, Wrench, Terminal, AlertCircle, CheckCircle2,
+  Brain, Wrench, Terminal, AlertCircle, CheckCircle2, Menu,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { MicRecorder, transcribeLocalWav, fetchLocalTtsBlob } from '../lib/audio.js';
@@ -34,6 +34,16 @@ function describeActiveWork(m) {
       case 'run_cmd': return `Running ${String(a.command || 'command').slice(0, 42)}…`;
       case 'vision_inspect': return 'Inspecting image on Laptop Vision…';
       case 'web_search': return `Searching web "${a.query || ''}"…`;
+      case 'web_fetch': return `Reading ${String(a.url || 'webpage').slice(0, 40)}…`;
+      case 'git_diff': return 'Checking git diff…';
+      case 'load_skill': return `Loading skill ${a.name || ''}…`;
+      case 'generate_3d_glb': return `Modeling 3D ${a.preset || 'asset'} (${a.outputPath || '.glb'})…`;
+      case 'generate_sfx_wav': return `Synthesizing SFX ${a.preset || ''}…`;
+      case 'generate_voice_asset': return `Generating voice clip (${a.outputPath || '.wav'})…`;
+      case 'generate_texture_png': return `Generating texture ${a.preset || ''}…`;
+      case 'browser_open': return `Opening ${String(a.url || 'page').slice(0, 40)}…`;
+      case 'browser_snapshot': return 'Inspecting browser accessibility tree…';
+      case 'browser_screenshot': return 'Capturing browser screenshot…';
       case 'verify_project': return 'Running automated project verification…';
       case 'delegate_node': return `Delegating to ${String(a.node || 'node').toUpperCase()}…`;
       case 'dispatch_swarm': return 'Launching 3-GPU Swarm…';
@@ -164,6 +174,30 @@ function formatActionLabel(tc, linkedCard) {
       return active ? `Inspecting ${a.imagePath || 'image'}` : `Inspected ${a.imagePath || 'image'}`;
     case 'web_search':
       return active ? `Searching web "${a.query || ''}"` : `Searched web "${a.query || ''}"`;
+    case 'web_fetch':
+      return active ? `Reading ${String(a.url || 'page').slice(0, 44)}` : `Read ${String(a.url || 'page').slice(0, 44)}`;
+    case 'git_diff':
+      return active ? 'Checking git diff' : 'Checked git diff';
+    case 'load_skill':
+      return active ? `Loading skill ${a.name || ''}` : `Loaded skill ${a.name || ''}`;
+    case 'generate_3d_glb':
+      return active ? `Modeling 3D ${a.outputPath || '.glb'}` : `Generated 3D model ${a.outputPath || '.glb'}`;
+    case 'generate_sfx_wav':
+      return active ? `Synthesizing ${a.preset || 'SFX'}` : `Generated SFX ${a.outputPath || a.preset || '.wav'}`;
+    case 'generate_voice_asset':
+      return active ? `Generating voice ${a.outputPath || '.wav'}` : `Generated voice ${a.outputPath || '.wav'}`;
+    case 'generate_texture_png':
+      return active ? `Generating texture ${a.preset || ''}` : `Generated texture ${a.outputPath || a.preset || '.png'}`;
+    case 'browser_open':
+      return active ? `Opening ${String(a.url || 'page').slice(0, 44)}` : `Opened ${String(a.url || 'page').slice(0, 44)}`;
+    case 'browser_snapshot':
+      return active ? 'Reading browser snapshot' : 'Captured browser snapshot';
+    case 'browser_screenshot':
+      return active ? 'Capturing screenshot' : `Captured ${a.filename || 'screenshot'}`;
+    case 'browser_act':
+      return active ? `Browser ${a.action || 'action'}` : `Ran browser ${a.action || 'action'}`;
+    case 'browser_close':
+      return 'Closed browser';
     case 'verify_project':
       return active ? 'Verifying project (syntax + runtime)' : failed ? 'Verification failed' : 'Verified project';
     case 'check_cluster_status':
@@ -390,6 +424,7 @@ export default function ChatView({
   voiceStatus,
   onSavePersonalization,
   onOpenPersonalization,
+  onOpenMobileMenu,
   onUpdateChat,
   agents,
   cards = [],
@@ -1005,8 +1040,8 @@ export default function ChatView({
           className="w-full bg-transparent text-[15px] text-[#ececec] placeholder-[#8e8e8e] resize-none focus:outline-none max-h-44 leading-relaxed"
         />
 
-        <div className="flex items-center justify-between pt-2">
-          <div className="flex items-center gap-1.5 relative">
+        <div className="flex items-center justify-between gap-2 pt-2 flex-wrap sm:flex-nowrap">
+          <div className="flex items-center gap-1.5 relative flex-wrap min-w-0">
             <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => handleFile(e.target.files?.[0])} />
             <button
               onClick={() => setAttachMenuOpen(!attachMenuOpen)}
@@ -1160,20 +1195,29 @@ export default function ChatView({
 
   return (
     <div className="flex flex-col h-full bg-[#212121]">
-      {/* Open WebUI Top Bar */}
-      <header className="h-14 px-4 flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2">
-          <div className="relative">
+      {/* Open WebUI Top Bar (Desktop + Mobile) */}
+      <header className="h-14 px-3 md:px-4 flex items-center justify-between gap-2 shrink-0 border-b border-white/[0.04] md:border-b-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {onOpenMobileMenu && (
+            <button
+              onClick={onOpenMobileMenu}
+              aria-label="Open navigation menu"
+              className="md:hidden p-2 rounded-xl text-[#b4b4b4] hover:text-white hover:bg-white/[0.08] transition shrink-0 cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+          )}
+          <div className="relative min-w-0">
             <button
               onClick={() => setModelOpen(!modelOpen)}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-xl hover:bg-white/[0.06] transition text-[15px] font-semibold text-[#ececec] cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 md:px-3 py-1.5 rounded-xl hover:bg-white/[0.06] transition text-[14px] md:text-[15px] font-semibold text-[#ececec] cursor-pointer max-w-[220px] sm:max-w-none"
             >
-              <span>{activeModelMeta.label}</span>
-              <ChevronDown className="w-4 h-4 text-[#9b9b9b]" />
+              <span className="truncate">{activeModelMeta.label}</span>
+              <ChevronDown className="w-4 h-4 text-[#9b9b9b] shrink-0" />
             </button>
 
             {modelOpen && (
-              <div className="absolute left-0 mt-1.5 w-80 rounded-2xl bg-[#2a2a2a] border border-white/[0.09] shadow-2xl p-1.5 z-40">
+              <div className="absolute left-0 mt-1.5 w-72 sm:w-80 max-w-[calc(100vw-2rem)] rounded-2xl bg-[#2a2a2a] border border-white/[0.09] shadow-2xl p-1.5 z-40">
                 {MODELS.map((m) => (
                   <button
                     key={m.id}
@@ -1196,6 +1240,20 @@ export default function ChatView({
               </div>
             )}
           </div>
+        </div>
+
+        <div className="flex md:hidden items-center gap-1.5 shrink-0">
+          <span className="px-2 py-0.5 rounded-full bg-[#171717] border border-white/[0.06] text-[11px] text-[#b4b4b4] flex items-center gap-1">
+            <span className={`w-2 h-2 rounded-full ${agents.some((a) => a.status !== 'offline') ? 'bg-emerald-400' : 'bg-red-400'}`} />
+            {agents.filter((a) => a.status !== 'offline').length}/{agents.length || 3}
+          </span>
+          <button
+            onClick={onOpenPersonalization}
+            aria-label="Personalization & Voice"
+            className="p-2 rounded-xl bg-[#171717] border border-white/[0.06] text-[#b4b4b4] hover:text-white cursor-pointer"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+          </button>
         </div>
 
         <div className="hidden md:flex items-center gap-2">
@@ -1452,7 +1510,7 @@ export default function ChatView({
             </div>
           </div>
 
-          <div className="px-4 pb-4 pt-2 shrink-0">{composer}</div>
+          <div className="px-3 md:px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 shrink-0">{composer}</div>
         </>
       )}
 

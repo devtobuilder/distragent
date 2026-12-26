@@ -46,22 +46,22 @@ export default function AgentsView({ agents, cards, onSelectCard }) {
   }, [unifiedLogs.length]);
 
   return (
-    <div className="h-full overflow-y-auto bg-[#212121] p-6">
-      <div className="max-w-5xl mx-auto space-y-6">
-        <div className="flex items-start justify-between gap-4 flex-wrap">
-          <div>
-            <h2 className="text-lg font-semibold text-white tracking-tight">Cluster Nodes &amp; A2A Agent Cards</h2>
+    <div className="h-full overflow-y-auto bg-[#212121] p-4 md:p-6">
+      <div className="max-w-5xl mx-auto space-y-5 md:space-y-6">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <h2 className="text-base md:text-lg font-semibold text-white tracking-tight">Cluster Nodes &amp; A2A Agent Cards</h2>
             <p className="text-xs text-[#8e8e8e] mt-0.5">
               Live hardware telemetry across your distributed local `llama-server` syndicate
             </p>
           </div>
           <button
             onClick={copyUrl}
-            className="px-3.5 py-2 rounded-xl bg-[#171717] hover:bg-[#2a2a2a] border border-white/[0.08] text-xs text-[#d4d4d4] flex items-center gap-2 transition cursor-pointer"
+            className="px-3 py-2 rounded-xl bg-[#171717] hover:bg-[#2a2a2a] border border-white/[0.08] text-xs text-[#d4d4d4] flex items-center gap-2 transition cursor-pointer max-w-full"
           >
-            <Radio className="w-3.5 h-3.5 text-emerald-400" />
-            <span className="font-mono">http://127.0.0.1:18000/v1</span>
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-[#8e8e8e]" />}
+            <Radio className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span className="font-mono truncate">http://127.0.0.1:18000/v1</span>
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-[#8e8e8e] shrink-0" />}
           </button>
         </div>
 

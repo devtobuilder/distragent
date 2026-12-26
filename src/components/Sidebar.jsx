@@ -9,6 +9,8 @@ import { api } from '../lib/api.js';
 export default function Sidebar({
   collapsed,
   onToggleCollapse,
+  mobileOpen = false,
+  onCloseMobile,
   activeView,
   onSelectView,
   projects,
@@ -45,7 +47,7 @@ export default function Sidebar({
     { id: 'kanban', label: 'Kanban Board', icon: KanbanSquare, badge: runningCount || null },
     { id: 'agents', label: 'Cluster & Agents', icon: Cpu },
     { id: 'browser', label: 'Browser & Vision', icon: Globe },
-    { id: 'workspace', label: 'Workspace & Remote', icon: FolderGit2 },
+    { id: 'workspace', label: 'Skills, Tools & Remote', icon: FolderGit2 },
   ];
 
   async function handleBrowseFolder() {
@@ -86,9 +88,9 @@ export default function Sidebar({
     onProjectsChanged(r.projects, r.projects[0] || null);
   }
 
-  if (collapsed) {
+  if (collapsed && !mobileOpen) {
     return (
-      <aside className="w-14 shrink-0 bg-[#171717] border-r border-white/[0.06] flex flex-col items-center py-3 gap-2">
+      <aside className="hidden md:flex w-14 shrink-0 bg-[#171717] border-r border-white/[0.06] flex-col items-center py-3 gap-2">
         <button onClick={onToggleCollapse} title="Expand sidebar" className="p-2 rounded-xl text-[#9b9b9b] hover:text-white hover:bg-white/[0.07] transition cursor-pointer">
           <PanelLeftOpen className="w-5 h-5" />
         </button>
@@ -124,7 +126,18 @@ export default function Sidebar({
   const onlineCount = agents.filter((a) => a.status !== 'offline').length;
 
   return (
-    <aside className="w-[264px] shrink-0 bg-[#171717] border-r border-white/[0.06] flex flex-col h-full select-none relative">
+    <>
+      {mobileOpen && (
+        <div
+          onClick={onCloseMobile}
+          className="fixed inset-0 bg-black/65 backdrop-blur-xs z-40 md:hidden"
+        />
+      )}
+      <aside
+        className={`${
+          mobileOpen ? 'fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[85vw] shadow-2xl' : 'hidden md:flex w-[264px]'
+        } shrink-0 bg-[#171717] border-r border-white/[0.06] flex-col h-full select-none relative`}
+      >
       {/* Header */}
       <div className="px-3 pt-3 pb-2 flex items-center justify-between">
         <button
@@ -140,9 +153,14 @@ export default function Sidebar({
           <button onClick={() => { onNewChat(); onSelectView('chat'); }} title="New Chat" className="p-2 rounded-xl text-[#9b9b9b] hover:text-white hover:bg-white/[0.07] transition cursor-pointer">
             <SquarePen className="w-4 h-4" />
           </button>
-          <button onClick={onToggleCollapse} title="Collapse sidebar" className="p-2 rounded-xl text-[#9b9b9b] hover:text-white hover:bg-white/[0.07] transition cursor-pointer">
+          <button onClick={onToggleCollapse} title="Collapse sidebar" className="hidden md:inline-flex p-2 rounded-xl text-[#9b9b9b] hover:text-white hover:bg-white/[0.07] transition cursor-pointer">
             <PanelLeftClose className="w-4 h-4" />
           </button>
+          {mobileOpen && (
+            <button onClick={onCloseMobile} title="Close menu" className="md:hidden p-2 rounded-xl text-[#9b9b9b] hover:text-white hover:bg-white/[0.07] transition cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -391,6 +409,7 @@ export default function Sidebar({
           </form>
         </div>
       )}
-    </aside>
+      </aside>
+    </>
   );
 }
