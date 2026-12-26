@@ -4,11 +4,14 @@
   "description": "100% local multi-GPU distributed AI agent workspace — Open WebUI-inspired chat, Kanban sub-agent board, Playwright browser automation, local VLM vision QA, and remote HTTPS tunnel access.",
   "license": "MIT",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "start": "node server/index.cjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "desktop": "electron .",
+    "build:exe": "node electron/make-icon.cjs && node electron/package-exe.cjs"
   },
   "dependencies": {
     "kokoro-js": "^1.2.1",
@@ -19,8 +22,10 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
+    "@electron/packager": "^20.3.1",
     "@tailwindcss/vite": "^4.0.9",
     "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^45.8.2",
     "tailwindcss": "^4.0.9",
     "vite": "^6.1.1"
   }

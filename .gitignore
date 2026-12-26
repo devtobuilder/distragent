@@ -5,3 +5,5 @@ data/
 *.log
 .wb-snapshots/
 .wb-worktrees/
+release/
+.electron-stage/
