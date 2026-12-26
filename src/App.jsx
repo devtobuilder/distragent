@@ -8,20 +8,24 @@ import AgentsView from './components/AgentsView.jsx';
 import VisionBrowserView from './components/VisionBrowserView.jsx';
 import WorkspaceView from './components/WorkspaceView.jsx';
 
-function makeEmptyChat() {
-  return { id: 'chat_' + Date.now().toString(36), title: 'New Chat', messages: [], updatedAt: new Date().toISOString() };
+function makeEmptyChat(projectId = null) {
+  return { id: 'chat_' + Date.now().toString(36), projectId, title: 'New Chat', messages: [], updatedAt: new Date().toISOString() };
 }
 
 export default function App() {
   const [authInfo, setAuthInfo] = useState(null);
   const [collapsed, setCollapsed] = useState(false);
   const [activeView, setActiveView] = useState('chat');
+  const [projects, setProjects] = useState([]);
+  const [activeProjectId, setActiveProjectId] = useState(null);
   const [cwd, setCwd] = useState('C:\\Users\\pickl\\racing-game');
   const [agents, setAgents] = useState([]);
   const [cards, setCards] = useState([]);
   const [selectedCardId, setSelectedCardId] = useState(null);
   const [chats, setChats] = useState([]);
   const [activeChatId, setActiveChatId] = useState(null);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0] || null;
 
   const loadAuth = useCallback(async () => {
     try {
@@ -31,6 +35,20 @@ export default function App() {
     } catch {
       setAuthInfo({ authenticated: true, initialized: false, remote: false });
     }
+  }, []);
+
+  const loadProjects = useCallback(async () => {
+    try {
+      const d = await api.getProjects();
+      const list = d.projects || [];
+      setProjects(list);
+      if (list.length > 0) {
+        const savedId = localStorage.getItem('distragent_active_project');
+        const chosen = list.find((p) => p.id === savedId) || list[0];
+        setActiveProjectId(chosen.id);
+        setCwd(chosen.path);
+      }
+    } catch {}
   }, []);
 
   const refreshAgents = useCallback(async () => {
@@ -70,6 +88,7 @@ export default function App() {
 
   useEffect(() => {
     if (!authInfo?.authenticated) return;
+    loadProjects();
     refreshAgents();
     refreshCards();
     loadChats();
@@ -96,7 +115,7 @@ export default function App() {
       }));
     });
     return () => { clearInterval(timer); ev.close(); };
-  }, [authInfo?.authenticated, refreshAgents, refreshCards, loadChats]);
+  }, [authInfo?.authenticated, loadProjects, refreshAgents, refreshCards, loadChats]);
 
   if (!authInfo) {
     return <div className="h-screen bg-[#212121] flex items-center justify-center text-sm text-[#8e8e8e]">Connecting to Distragent…</div>;
@@ -106,11 +125,32 @@ export default function App() {
     return <LoginScreen initialized={authInfo.initialized} remote={authInfo.remote} onSuccess={loadAuth} />;
   }
 
-  const activeChat = chats.find((c) => c.id === activeChatId) || makeEmptyChat();
+  const activeChat = chats.find((c) => c.id === activeChatId) || makeEmptyChat(activeProject?.id || null);
   const runningCount = cards.filter((c) => c.status === 'running').length;
 
+  function handleSelectProject(proj) {
+    if (!proj) return;
+    setActiveProjectId(proj.id);
+    setCwd(proj.path);
+    localStorage.setItem('distragent_active_project', proj.id);
+    // Focus an existing chat in this project, or start a fresh one
+    const match = chats.find((c) => c.projectId === proj.id);
+    if (match) {
+      setActiveChatId(match.id);
+    } else {
+      const fresh = makeEmptyChat(proj.id);
+      setChats((prev) => [fresh, ...prev]);
+      setActiveChatId(fresh.id);
+    }
+  }
+
+  function handleProjectsChanged(nextList, focusProj) {
+    setProjects(nextList);
+    if (focusProj) handleSelectProject(focusProj);
+  }
+
   function handleNewChat() {
-    const fresh = makeEmptyChat();
+    const fresh = makeEmptyChat(activeProject?.id || null);
     setChats((prev) => [fresh, ...prev]);
     setActiveChatId(fresh.id);
   }
@@ -121,7 +161,6 @@ export default function App() {
       return exists ? prev.map((c) => (c.id === updated.id ? updated : c)) : [updated, ...prev];
     });
     if (persist) {
-      // Strip giant inline base64 images when saving chat history JSON
       const slim = {
         ...updated,
         updatedAt: new Date().toISOString(),
@@ -136,7 +175,7 @@ export default function App() {
     setChats((prev) => {
       const rest = prev.filter((c) => c.id !== id);
       if (rest.length === 0) {
-        const fresh = makeEmptyChat();
+        const fresh = makeEmptyChat(activeProject?.id || null);
         setActiveChatId(fresh.id);
         return [fresh];
       }
@@ -156,7 +195,7 @@ export default function App() {
     setActiveView('browser');
     try {
       const r = await api.visionInspect({ imagePath, cwd });
-      const fresh = makeEmptyChat();
+      const fresh = makeEmptyChat(activeProject?.id || null);
       fresh.title = 'Vision QA: ' + imagePath.split(/[\\/]/).pop();
       fresh.messages = [
         { id: 'u1', role: 'user', content: `Inspect screenshot: ${imagePath}`, image: `/api/image?path=${encodeURIComponent(imagePath)}` },
@@ -180,6 +219,10 @@ export default function App() {
         onToggleCollapse={() => setCollapsed(!collapsed)}
         activeView={activeView}
         onSelectView={setActiveView}
+        projects={projects}
+        activeProject={activeProject}
+        onSelectProject={handleSelectProject}
+        onProjectsChanged={handleProjectsChanged}
         chats={chats}
         activeChatId={activeChatId}
         onNewChat={handleNewChat}
@@ -194,6 +237,7 @@ export default function App() {
         {activeView === 'chat' && (
           <ChatView
             chat={activeChat}
+            activeProject={activeProject}
             onUpdateChat={handleUpdateChat}
             agents={agents}
             onCreateKanbanAndRun={handleCreateKanbanAndRun}

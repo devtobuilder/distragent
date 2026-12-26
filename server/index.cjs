@@ -22,6 +22,7 @@ const LEGACY_WORK = path.resolve('C:\\Users\\pickl\\Documents\\Codex\\2026-12-25
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const CARDS_FILE = path.join(DATA_DIR, 'kanban.json');
 const CHATS_FILE = path.join(DATA_DIR, 'chats.json');
+const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(SHOTS_DIR, { recursive: true });
@@ -47,6 +48,7 @@ const MIME = {
 // ---- Persistent Kanban Cards & Chat History ----
 let cards = [];
 let chats = [];
+let projects = [];
 const activeProcs = new Map(); // cardId -> ChildProcess
 const sseClients = new Set();
 
@@ -62,6 +64,10 @@ function saveCards() {
 }
 function saveChats() {
   try { fs.writeFileSync(CHATS_FILE, JSON.stringify(chats.slice(0, 50), null, 2), 'utf8'); }
+  catch {}
+}
+function saveProjects() {
+  try { fs.writeFileSync(PROJECTS_FILE, JSON.stringify(projects, null, 2), 'utf8'); }
   catch {}
 }
 
@@ -94,6 +100,11 @@ for (const c of cards) {
 }
 saveCards();
 chats = loadJson(CHATS_FILE, []);
+projects = loadJson(PROJECTS_FILE, [
+  { id: 'proj_racing', name: 'racing-game', path: config.defaultWorkspace, description: '3D Three.js arcade racing game', createdAt: new Date().toISOString() },
+  { id: 'proj_distragent', name: 'Distragent', path: ROOT_DIR, description: 'Distributed local AI syndicate app', createdAt: new Date().toISOString() },
+]);
+saveProjects();
 
 function broadcast(event, data) {
   const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -491,6 +502,62 @@ const server = http.createServer(async (req, res) => {
       saveCards();
       broadcast('card_deleted', { id });
       return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- Projects (Antigravity-style Workspace Folders) ----
+    if (req.method === 'GET' && pathname === '/api/projects') {
+      return sendJson(res, 200, { projects });
+    }
+    if (req.method === 'POST' && pathname === '/api/projects') {
+      const b = await readJsonBody(req);
+      const rawPath = String(b.path || '').trim();
+      if (!rawPath) return sendJson(res, 400, { error: 'Project folder path is required.' });
+      const resolved = path.resolve(rawPath);
+      if (!fs.existsSync(resolved)) {
+        if (b.createIfMissing) fs.mkdirSync(resolved, { recursive: true });
+        else return sendJson(res, 400, { error: `Folder does not exist: ${resolved}` });
+      }
+      const existing = projects.find(p => path.resolve(p.path).toLowerCase() === resolved.toLowerCase());
+      if (existing) return sendJson(res, 200, { project: existing, projects });
+      const proj = {
+        id: 'proj_' + Date.now().toString(36),
+        name: String(b.name || path.basename(resolved) || 'Project').trim(),
+        path: resolved,
+        description: String(b.description || '').trim(),
+        createdAt: new Date().toISOString(),
+      };
+      projects.unshift(proj);
+      saveProjects();
+      return sendJson(res, 200, { project: proj, projects });
+    }
+    if (req.method === 'DELETE' && pathname.startsWith('/api/projects/')) {
+      const id = pathname.split('/')[3];
+      projects = projects.filter(p => p.id !== id);
+      saveProjects();
+      return sendJson(res, 200, { ok: true, projects });
+    }
+    if (req.method === 'POST' && pathname === '/api/projects/pick-folder') {
+      if (auth.isRemoteRequest(req)) {
+        return sendJson(res, 400, { error: 'Folder picker dialog is only available on the local desktop. Enter the folder path manually when remote.' });
+      }
+      const { execFileSync } = require('node:child_process');
+      const psScript = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select Project Folder for Distragent'; $f.ShowNewFolderButton = $true; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
+      try {
+        const picked = execFileSync('powershell.exe', ['-NoProfile', '-STA', '-Command', psScript], { encoding: 'utf8', timeout: 60000 }).trim();
+        return sendJson(res, 200, { path: picked || null });
+      } catch (e) {
+        return sendJson(res, 500, { error: 'Could not open folder picker: ' + e.message });
+      }
+    }
+    if (req.method === 'GET' && pathname === '/api/file-content') {
+      const cwd = path.resolve(parsedUrl.searchParams.get('cwd') || config.defaultWorkspace);
+      const rel = String(parsedUrl.searchParams.get('rel') || '').trim();
+      const target = path.resolve(cwd, rel);
+      if (!target.toLowerCase().startsWith(cwd.toLowerCase()) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+        return sendJson(res, 404, { error: 'File not found in project.' });
+      }
+      const raw = fs.readFileSync(target, 'utf8');
+      return sendJson(res, 200, { rel, content: raw.slice(0, 24000), truncated: raw.length > 24000 });
     }
 
     // ---- Chat Threads Persistence ----
