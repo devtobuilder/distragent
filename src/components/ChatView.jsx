@@ -225,7 +225,51 @@ function formatActionLabel(tc, linkedCard) {
   }
 }
 
-function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
+function extractMediaFromTool(tc) {
+  let parsed = null;
+  if (typeof tc.output === 'string' && tc.output.trim().startsWith('{')) {
+    try { parsed = JSON.parse(tc.output); } catch {}
+  }
+  const rel = parsed?.path || tc.args?.outputPath || null;
+  if (!rel || typeof rel !== 'string') return null;
+  const clean = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (/\.(?:wav|mp3|ogg|m4a|webm|flac)$/i.test(clean)) return { kind: 'audio', rel: clean };
+  if (/\.(?:png|jpg|jpeg|webp|gif|svg)$/i.test(clean)) return { kind: 'image', rel: clean };
+  return null;
+}
+
+function extractAudioRefsFromText(text) {
+  if (!text) return [];
+  const found = new Set();
+  const rx = /(?:`|["'(]|^|\s)([a-zA-Z0-9_./-]+\.(?:wav|mp3|ogg|m4a|flac))(?=`|["')]|\s|$|[.,;:])/gi;
+  let m;
+  while ((m = rx.exec(text)) !== null) {
+    const rel = m[1].replace(/^\.\//, '');
+    if (rel && !rel.startsWith('http')) found.add(rel);
+  }
+  return [...found];
+}
+
+function InlineAudioPlayer({ rel, cwd }) {
+  const src = `/api/project-file?cwd=${encodeURIComponent(cwd || '')}&rel=${encodeURIComponent(rel)}`;
+  const name = rel.split('/').pop();
+  return (
+    <div className="mt-2 rounded-2xl bg-[#171717] border border-white/[0.08] px-3 py-2 flex flex-col sm:flex-row sm:items-center gap-2 max-w-md">
+      <div className="flex items-center gap-2 min-w-0">
+        <Volume2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+        <span className="text-xs font-mono text-[#e5e5e5] truncate" title={rel}>{name}</span>
+      </div>
+      <audio
+        controls
+        preload="metadata"
+        src={src}
+        className="h-8 w-full sm:w-56 shrink-0"
+      />
+    </div>
+  );
+}
+
+function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard, projectCwd }) {
   const [open, setOpen] = useState(!!defaultOpen);
   const [now, setNow] = useState(() => Date.now());
   const logBoxRef = useRef(null);
@@ -246,6 +290,7 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
 
   const label = formatActionLabel(tc, linkedCard);
   const recentLogs = (linkedCard?.logs || []).slice(-60);
+  const media = tc.status === 'done' && tc.ok !== false ? extractMediaFromTool(tc) : null;
 
   useEffect(() => {
     if (!open || !logPinnedRef.current) return;
@@ -292,6 +337,23 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
           )}
         </button>
       </div>
+
+      {/* Always show inline audio player right under generated SFX/voice actions so user can press Play immediately */}
+      {media?.kind === 'audio' && projectCwd && (
+        <InlineAudioPlayer rel={media.rel} cwd={projectCwd} />
+      )}
+
+      {/* Show inline image thumbnail right under generated textures */}
+      {media?.kind === 'image' && projectCwd && (
+        <div className="mt-2 inline-flex flex-col gap-1 rounded-2xl bg-[#171717] border border-white/[0.08] p-2">
+          <img
+            src={`/api/project-file?cwd=${encodeURIComponent(projectCwd)}&rel=${encodeURIComponent(media.rel)}`}
+            alt={media.rel}
+            className="w-36 h-36 object-cover rounded-xl bg-black border border-white/[0.06]"
+          />
+          <span className="text-[11px] font-mono text-[#9b9b9b] truncate max-w-[144px]">{media.rel}</span>
+        </div>
+      )}
 
       {/* Distinct structured breakdown when expanded */}
       {open && (
@@ -1412,12 +1474,28 @@ export default function ChatView({
                               tc={tc}
                               defaultOpen={expandAllActivity}
                               onOpenKanbanCard={onOpenKanbanCard}
-                              onStopCard={stopCard}
                               linkedCard={tc.cardId ? cards.find((c) => c.id === tc.cardId) : null}
+                              projectCwd={activeProject?.path}
                             />
                           ))}
                         </div>
                       )}
+
+                      {activeProject?.path && (() => {
+                        const toolAudioSet = new Set(
+                          (m.toolCalls || []).map(extractMediaFromTool).filter((x) => x?.kind === 'audio').map((x) => x.rel)
+                        );
+                        const mentionedAudio = extractAudioRefsFromText(`${m.content || ''}\n${m.finalReport || ''}`)
+                          .filter((rel) => !toolAudioSet.has(rel));
+                        if (!mentionedAudio.length) return null;
+                        return (
+                          <div className="mt-1">
+                            {mentionedAudio.map((rel) => (
+                              <InlineAudioPlayer key={rel} rel={rel} cwd={activeProject.path} />
+                            ))}
+                          </div>
+                        );
+                      })()}
 
                       {m.finalReport && (
                         <div className="mt-3 pt-3 border-t border-white/[0.08] prose-owui text-[14.5px] text-[#e5e5e5]">
