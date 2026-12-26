@@ -140,22 +140,23 @@ function summarizeToolArgs(name, args) {
 function formatActionLabel(tc, linkedCard) {
   const a = tc.args || {};
   const active = tc.status === 'running';
+  const failed = tc.status === 'done' && tc.ok === false;
   switch (tc.name) {
     case 'read_file': {
       const loc = a.path ? `${a.path}${a.startLine ? `:${a.startLine}${a.endLine ? `-${a.endLine}` : ''}` : ''}` : 'file';
-      return active ? `Reading ${loc}` : `Read ${loc}`;
+      return active ? `Reading ${loc}` : failed ? `Read failed · ${loc}` : `Read ${loc}`;
     }
     case 'list_files':
-      return active ? `Listing ${a.dir || 'files'}` : `Listed ${a.dir || 'files'}`;
+      return active ? `Listing ${a.dir || 'files'}` : failed ? `List failed · ${a.dir || 'files'}` : `Listed ${a.dir || 'files'}`;
     case 'search_text':
       return active ? `Searching "${a.query || ''}"` : `Searched "${a.query || ''}"`;
     case 'patch_file':
-      return active ? `Editing ${a.path || 'file'}` : `Edited ${a.path || 'file'}`;
+      return active ? `Editing ${a.path || 'file'}` : failed ? `Edit failed · ${a.path || 'file'}` : `Edited ${a.path || 'file'}`;
     case 'write_file':
-      return active ? `Writing ${a.path || 'file'}` : `Wrote ${a.path || 'file'}`;
+      return active ? `Writing ${a.path || 'file'}` : failed ? `Write failed · ${a.path || 'file'}` : `Wrote ${a.path || 'file'}`;
     case 'run_cmd': {
       const cmd = String(a.command || 'command').slice(0, 56);
-      return active ? `Running ${cmd}` : `Ran ${cmd}`;
+      return active ? `Running ${cmd}` : failed ? `Command failed · ${cmd}` : `Ran ${cmd}`;
     }
     case 'vision_inspect':
       return active ? `Inspecting ${a.imagePath || 'image'}` : `Inspected ${a.imagePath || 'image'}`;

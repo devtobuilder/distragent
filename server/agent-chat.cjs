@@ -146,11 +146,11 @@ const CHAT_TOOLS = [
     type: 'function',
     function: {
       name: 'run_cmd',
-      description: 'Run a shell command in the focused project folder (15s timeout).',
+      description: 'Run a Windows cmd.exe command in the focused project folder (15s timeout). Use node, npm, git, or dir — NEVER Unix ls/grep (use list_files and search_text tools instead).',
       parameters: {
         type: 'object',
         properties: {
-          command: { type: 'string', description: 'Command to run' },
+          command: { type: 'string', description: 'Windows command to run' },
         },
         required: ['command'],
       },
@@ -328,14 +328,38 @@ async function executeTool(name, args, cwd, hooks = {}) {
     if (name === 'patch_file') {
       const target = safeResolve(cwd, args?.path);
       if (!fs.existsSync(target)) return { ok: false, output: `File not found: ${args?.path}`, ms: Date.now() - t0 };
-      const cur = fs.readFileSync(target, 'utf8');
-      const oldText = String(args?.old_text ?? '');
-      const newText = String(args?.new_text ?? '');
-      if (!oldText || !cur.includes(oldText)) {
-        return { ok: false, output: `old_text not found in ${args?.path}`, ms: Date.now() - t0 };
+      const curRaw = fs.readFileSync(target, 'utf8');
+      const usesCrlf = curRaw.includes('\r\n');
+      const cur = curRaw.replace(/\r\n/g, '\n');
+      const oldText = String(args?.old_text ?? '').replace(/\r\n/g, '\n');
+      const newText = String(args?.new_text ?? '').replace(/\r\n/g, '\n');
+      if (!oldText) return { ok: false, output: `Missing old_text for ${args?.path}`, ms: Date.now() - t0 };
+
+      let next = null;
+      if (cur.includes(oldText)) {
+        next = cur.replace(oldText, newText);
+      } else {
+        // Fallback: line-trimmed match so minor indentation differences don't fail a valid patch
+        const curLines = cur.split('\n');
+        const oldLines = oldText.split('\n').map(l => l.trim());
+        for (let i = 0; i <= curLines.length - oldLines.length; i++) {
+          let match = true;
+          for (let j = 0; j < oldLines.length; j++) {
+            if (curLines[i + j].trim() !== oldLines[j]) { match = false; break; }
+          }
+          if (match) {
+            const before = curLines.slice(0, i);
+            const after = curLines.slice(i + oldLines.length);
+            next = [...before, newText, ...after].join('\n');
+            break;
+          }
+        }
       }
-      const next = cur.replace(oldText, newText);
-      fs.writeFileSync(target, next, 'utf8');
+
+      if (next === null) {
+        return { ok: false, output: `old_text not found in ${args?.path}. Read the exact target lines with read_file first.`, ms: Date.now() - t0 };
+      }
+      fs.writeFileSync(target, usesCrlf ? next.replace(/\n/g, '\r\n') : next, 'utf8');
       return { ok: true, output: `Patched ${args.path} (${oldText.length} -> ${newText.length} chars)`, ms: Date.now() - t0 };
     }
 
