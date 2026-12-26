@@ -5,6 +5,7 @@ import {
   FolderOpen, ChevronDown, Plus, Check, X, FolderPlus, SlidersHorizontal,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
+import FolderBrowserModal from './FolderBrowserModal.jsx';
 
 export default function Sidebar({
   collapsed,
@@ -30,6 +31,7 @@ export default function Sidebar({
   const [search, setSearch] = useState('');
   const [projOpen, setProjOpen] = useState(false);
   const [addingProj, setAddingProj] = useState(false);
+  const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [newPath, setNewPath] = useState('');
   const [createDir, setCreateDir] = useState(false);
@@ -50,19 +52,18 @@ export default function Sidebar({
     { id: 'workspace', label: 'Skills, Tools & Remote', icon: FolderGit2 },
   ];
 
-  async function handleBrowseFolder() {
+  function handleBrowseFolder() {
     setProjErr('');
-    try {
-      const r = await api.pickFolder();
-      if (r.path) {
-        setNewPath(r.path);
-        if (!newName.trim()) {
-          const base = r.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
-          if (base) setNewName(base);
-        }
-      }
-    } catch (e) {
-      setProjErr(e.message);
+    setFolderBrowserOpen(true);
+  }
+
+  function handleFolderPicked(pickedPath) {
+    setFolderBrowserOpen(false);
+    if (!pickedPath) return;
+    setNewPath(pickedPath);
+    if (!newName.trim()) {
+      const base = pickedPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+      if (base) setNewName(base);
     }
   }
 
@@ -409,6 +410,12 @@ export default function Sidebar({
           </form>
         </div>
       )}
+      <FolderBrowserModal
+        open={folderBrowserOpen}
+        initialPath={newPath || activeProject?.path || ''}
+        onClose={() => setFolderBrowserOpen(false)}
+        onSelect={handleFolderPicked}
+      />
       </aside>
     </>
   );

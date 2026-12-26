@@ -792,6 +792,70 @@ const server = http.createServer(async (req, res) => {
       saveProjects();
       return sendJson(res, 200, { ok: true, projects });
     }
+    // ---- Virtual Folder Explorer (works remotely on Mobile/Web & Desktop!) ----
+    if (req.method === 'GET' && pathname === '/api/fs/list') {
+      const os = require('node:os');
+      const homeDir = os.homedir() || 'C:\\Users\\pickl';
+      const rawPath = String(parsedUrl.searchParams.get('path') || '').trim();
+      const target = rawPath ? path.resolve(rawPath) : homeDir;
+      if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+        return sendJson(res, 404, { error: `Folder not found: ${target}` });
+      }
+      const folders = [];
+      let entries = [];
+      try { entries = fs.readdirSync(target, { withFileTypes: true }); }
+      catch (err) { return sendJson(res, 403, { error: `Cannot read folder: ${err.message}` }); }
+
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        if (e.name.startsWith('$') || e.name === 'System Volume Information' || e.name === 'Recovery') continue;
+        const full = path.join(target, e.name);
+        let hasGit = false, hasPkg = false;
+        try {
+          hasGit = fs.existsSync(path.join(full, '.git'));
+          hasPkg = fs.existsSync(path.join(full, 'package.json'));
+        } catch {}
+        folders.push({ name: e.name, path: full, hasGit, hasPkg, hidden: e.name.startsWith('.') });
+      }
+      folders.sort((a, b) => (a.hidden - b.hidden) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+      const parent = path.dirname(target);
+      const quickRoots = [
+        { label: 'Home', path: homeDir },
+        { label: 'Documents', path: path.join(homeDir, 'Documents') },
+        { label: 'Desktop', path: path.join(homeDir, 'Desktop') },
+        { label: 'C:\\', path: 'C:\\' },
+      ].filter(r => fs.existsSync(r.path));
+      for (const drv of ['D:\\', 'E:\\', 'F:\\']) {
+        if (fs.existsSync(drv)) quickRoots.push({ label: drv, path: drv });
+      }
+
+      return sendJson(res, 200, {
+        currentPath: target,
+        parentPath: parent !== target ? parent : null,
+        quickRoots,
+        folders: folders.slice(0, 250),
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/fs/mkdir') {
+      const b = await readJsonBody(req);
+      const parentPath = path.resolve(String(b.parentPath || '').trim() || require('node:os').homedir());
+      const rawName = String(b.name || '').trim();
+      if (!rawName || /[<>:"/\\|?*]/.test(rawName) || rawName === '.' || rawName === '..') {
+        return sendJson(res, 400, { error: 'Invalid folder name.' });
+      }
+      if (!fs.existsSync(parentPath) || !fs.statSync(parentPath).isDirectory()) {
+        return sendJson(res, 404, { error: `Parent folder not found: ${parentPath}` });
+      }
+      const created = path.join(parentPath, rawName);
+      if (!created.toLowerCase().startsWith(parentPath.toLowerCase())) {
+        return sendJson(res, 400, { error: 'Invalid folder path.' });
+      }
+      fs.mkdirSync(created, { recursive: true });
+      return sendJson(res, 200, { ok: true, path: created, name: rawName });
+    }
+
     if (req.method === 'POST' && pathname === '/api/projects/pick-folder') {
       if (auth.isRemoteRequest(req)) {
         return sendJson(res, 400, { error: 'Folder picker dialog is only available on the local desktop. Enter the folder path manually when remote.' });

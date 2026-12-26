@@ -28,6 +28,8 @@ export const api = {
   createProject: (payload) => apiJson('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
   deleteProject: (id) => apiJson(`/api/projects/${id}`, { method: 'DELETE' }),
   pickFolder: () => apiJson('/api/projects/pick-folder', { method: 'POST' }),
+  listFs: (p = '') => apiJson(`/api/fs/list${p ? `?path=${encodeURIComponent(p)}` : ''}`),
+  mkdirFs: (parentPath, name) => apiJson('/api/fs/mkdir', { method: 'POST', body: JSON.stringify({ parentPath, name }) }),
   getFileContent: (cwd, rel) => apiJson(`/api/file-content?cwd=${encodeURIComponent(cwd)}&rel=${encodeURIComponent(rel)}`),
   getVoiceStatus: () => apiJson('/api/voice/status'),
   getSkills: () => apiJson('/api/skills'),
