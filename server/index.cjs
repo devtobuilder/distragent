@@ -156,6 +156,34 @@ function appendCardLog(card, rawLine, fallback) {
   broadcast('log', { cardId: card.id, entry, screenshots: card.screenshots });
 }
 
+function buildWorkerEnv() {
+  const extraDirs = [
+    path.dirname(process.execPath),
+    path.join(process.env.APPDATA || '', 'fnm', 'aliases', 'default'),
+    path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'git-2.56.1+1-win32-x64', 'bin'),
+    path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'node-26.15.1-win32-x64'),
+  ].filter((d) => d && fs.existsSync(d));
+  const curPath = process.env.PATH || process.env.Path || '';
+  const merged = [...new Set([...extraDirs, ...curPath.split(';').filter(Boolean)])].join(';');
+  return { ...process.env, PATH: merged, Path: merged };
+}
+
+function summarizeCardOutcome(card, exitCode) {
+  const texts = (card.logs || []).map((l) => l.text || '');
+  if (exitCode === 0) {
+    const tail = texts.slice(-6).reverse().find((t) => t && !t.startsWith('===') && !t.startsWith('---') && !t.startsWith('  ['));
+    return tail ? tail.slice(0, 180) : 'Completed cleanly (exit 0).';
+  }
+  const hitMax = texts.some((t) => /DONE in \d+ turns/i.test(t) || /Turn 18\/18/i.test(t));
+  const errLine = [...texts].reverse().find((t) => /EXIT [1-9]|Error:|failed|not recognized|Exception|cannot find/i.test(t));
+  if (hitMax && errLine) {
+    return `Reached max turns (exit ${exitCode}). Last error: ${errLine.replace(/^\s*<=\s*/, '').slice(0, 160)}`;
+  }
+  if (hitMax) return `Reached max turns without final completion (exit ${exitCode}).`;
+  if (errLine) return `Exit ${exitCode}: ${errLine.replace(/^\s*<=\s*/, '').slice(0, 180)}`;
+  return `Worker exited with code ${exitCode}. Inspect logs below for details.`;
+}
+
 function runCard(card) {
   if (activeProcs.has(card.id)) return card;
   const targetCwd = card.cwd && fs.existsSync(card.cwd) ? path.resolve(card.cwd) : config.defaultWorkspace;
@@ -207,6 +235,7 @@ function runCard(card) {
 
   const child = spawn(process.execPath, [scriptPath, ...spawnArgs], {
     cwd: targetCwd,
+    env: buildWorkerEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -229,7 +258,9 @@ function runCard(card) {
     card.durationSec = Number(((Date.now() - t0) / 1000).toFixed(1));
     if (card.status === 'running') {
       card.status = code === 0 ? 'done' : 'failed';
-      card.column = code === 0 ? 'review' : 'review';
+      card.column = 'review';
+      card.failureReason = code === 0 ? null : summarizeCardOutcome(card, card.exitCode);
+      card.summary = code === 0 ? summarizeCardOutcome(card, 0) : null;
     }
     saveCards();
     broadcast('card', card);

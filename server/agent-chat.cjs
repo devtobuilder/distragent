@@ -350,9 +350,17 @@ async function executeTool(name, args, cwd, hooks = {}) {
     if (name === 'run_cmd') {
       const command = String(args?.command || '').trim();
       if (!command) return { ok: false, output: 'Missing command', ms: Date.now() - t0 };
+      const extraDirs = [
+        path.dirname(process.execPath),
+        path.join(process.env.APPDATA || '', 'fnm', 'aliases', 'default'),
+        path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'git-2.56.1+1-win32-x64', 'bin'),
+      ].filter((d) => d && fs.existsSync(d));
+      const curPath = process.env.PATH || process.env.Path || '';
+      const mergedPath = [...new Set([...extraDirs, ...curPath.split(';').filter(Boolean)])].join(';');
       try {
         const out = execSync(command, {
           cwd,
+          env: { ...process.env, PATH: mergedPath, Path: mergedPath },
           timeout: 15000,
           maxBuffer: 1024 * 1024,
           encoding: 'utf8',

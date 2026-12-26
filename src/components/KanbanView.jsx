@@ -29,6 +29,20 @@ const CH_COLORS = {
   SWARM: 'text-indigo-300',
 };
 
+function getCardFailureReason(c) {
+  if (!c) return '';
+  if (c.failureReason) return c.failureReason;
+  const texts = (c.logs || []).map((l) => l.text || '');
+  const hitMax = texts.some((t) => /DONE in \d+ turns|Turn 18\/18/i.test(t));
+  const errLine = [...texts].reverse().find((t) => /EXIT [1-9]|Error:|failed|not recognized|Exception|cannot find/i.test(t));
+  if (hitMax && errLine) return `Hit max turns (exit ${c.exitCode ?? 1}) · ${errLine.replace(/^\s*<=\s*/, '').slice(0, 140)}`;
+  if (hitMax) return `Reached max turns without finishing (exit ${c.exitCode ?? 1})`;
+  if (errLine) return `Exit ${c.exitCode ?? 1} · ${errLine.replace(/^\s*<=\s*/, '').slice(0, 160)}`;
+  if (c.status === 'interrupted') return 'Interrupted when Distragent server restarted.';
+  if (c.status === 'cancelled') return 'Stopped manually.';
+  return `Worker exited with code ${c.exitCode ?? 1}. Open logs below for details.`;
+}
+
 export default function KanbanView({
   cards,
   cwd,
@@ -169,13 +183,26 @@ export default function KanbanView({
                             <MIcon className="w-3 h-3" /> {mm.label}
                           </span>
                           {c.status === 'running' && <span className="text-[11px] text-amber-300 font-medium animate-pulse">Running…</span>}
-                          {c.status === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
-                          {c.status === 'failed' && <AlertCircle className="w-4 h-4 text-red-400" />}
+                          {c.status === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-400" title="Completed cleanly (exit 0)" />}
+                          {c.status === 'failed' && (
+                            <span
+                              title={getCardFailureReason(c)}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-500/15 border border-red-500/30 text-[10px] font-medium text-red-300"
+                            >
+                              <AlertCircle className="w-3 h-3" /> Exit {c.exitCode ?? 1}
+                            </span>
+                          )}
                         </div>
 
                         <div className="text-[13.5px] font-medium text-white leading-snug mb-2">
                           {c.title}
                         </div>
+
+                        {c.status === 'failed' && (
+                          <div className="mb-2 px-2.5 py-1.5 rounded-xl bg-red-500/10 border border-red-500/20 text-[11px] text-red-200/90 line-clamp-2">
+                            {getCardFailureReason(c)}
+                          </div>
+                        )}
 
                         <div className="flex items-center justify-between text-[11px] text-[#8e8e8e]">
                           <div className="flex items-center gap-1">
@@ -317,9 +344,16 @@ export default function KanbanView({
                 <span className="text-xs font-semibold uppercase tracking-wide text-[#9b9b9b]">{selectedCard.mode}</span>
                 <span className="text-xs text-[#676767]">•</span>
                 <span className={`text-xs font-semibold ${
-                  selectedCard.status === 'running' ? 'text-amber-300' : selectedCard.status === 'done' ? 'text-emerald-400' : 'text-[#b4b4b4]'
+                  selectedCard.status === 'running'
+                    ? 'text-amber-300'
+                    : selectedCard.status === 'done'
+                    ? 'text-emerald-400'
+                    : selectedCard.status === 'failed'
+                    ? 'text-red-400'
+                    : 'text-[#b4b4b4]'
                 }`}>
                   {selectedCard.status.toUpperCase()}
+                  {selectedCard.status === 'failed' && selectedCard.exitCode != null ? ` (EXIT ${selectedCard.exitCode})` : ''}
                 </span>
                 {selectedCard.durationSec != null && <span className="text-xs text-[#7a7a7a]">({selectedCard.durationSec}s)</span>}
               </div>
@@ -348,6 +382,16 @@ export default function KanbanView({
               </button>
             </div>
           </div>
+
+          {selectedCard.status === 'failed' && (
+            <div className="px-5 py-2.5 border-b border-red-500/20 bg-red-500/10 flex items-start gap-2.5 text-xs text-red-200">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="font-semibold text-red-300">Why this card has a warning</div>
+                <div className="text-red-100/90 mt-0.5 break-words">{getCardFailureReason(selectedCard)}</div>
+              </div>
+            </div>
+          )}
 
           <div className="px-5 py-3 border-b border-white/[0.06] bg-[#1c1c1c] text-xs text-[#c4c4c4] whitespace-pre-wrap max-h-28 overflow-y-auto">
             {selectedCard.prompt}
