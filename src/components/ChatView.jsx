@@ -70,46 +70,35 @@ function WorkingStatusBar({ message }) {
 }
 
 function ThinkingBlock({ reasoning, thinkingMs, isThinkingNow, defaultOpen }) {
-  const [open, setOpen] = useState(defaultOpen || isThinkingNow);
+  const [open, setOpen] = useState(!!defaultOpen);
   useEffect(() => {
-    if (defaultOpen) setOpen(true);
-    else if (isThinkingNow) setOpen(true);
-  }, [defaultOpen, isThinkingNow]);
+    setOpen(!!defaultOpen);
+  }, [defaultOpen]);
 
   if (!reasoning && !isThinkingNow) return null;
-  const secs = thinkingMs ? `${(thinkingMs / 1000).toFixed(1)}s` : '';
+  const secs = thinkingMs >= 1000 ? formatElapsed(thinkingMs) : (thinkingMs > 0 ? `${(thinkingMs / 1000).toFixed(1)}s` : '');
 
   return (
-    <div className="mt-2.5 rounded-2xl bg-[#181818] border border-white/[0.07] overflow-hidden">
+    <div className="mt-2">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full px-3.5 py-2 flex items-center justify-between text-xs text-[#b4b4b4] hover:text-white hover:bg-white/[0.03] transition cursor-pointer"
+        className="inline-flex items-center gap-1 text-[13px] text-[#8e8e8e] hover:text-[#c4c4c4] transition cursor-pointer select-none"
       >
-        <span className="flex items-center gap-2 font-medium">
-          {isThinkingNow ? (
-            <Loader2 className="w-3.5 h-3.5 text-amber-300 animate-spin" />
-          ) : (
-            <Brain className="w-3.5 h-3.5 text-amber-300/90" />
-          )}
-          <span>
-            {isThinkingNow
-              ? `Thinking…${secs ? ` ${secs}` : ''}`
-              : `Thought${secs ? ` for ${secs}` : ''}`}
-          </span>
-          {reasoning && (
-            <span className="text-[10.5px] text-[#7a7a7a] font-mono">
-              ({reasoning.length.toLocaleString()} chars)
-            </span>
-          )}
+        <span className={isThinkingNow ? 'animate-pulse' : ''}>
+          {isThinkingNow
+            ? `Thinking${secs ? ` · ${secs}` : '…'}`
+            : `Thought${secs ? ` for ${secs}` : ''}`}
         </span>
-        {open ? <ChevronDown className="w-3.5 h-3.5 text-[#8e8e8e]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#8e8e8e]" />}
+        {open ? (
+          <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 opacity-70" />
+        )}
       </button>
       {open && (
-        <div className="px-3.5 pb-3 pt-1 border-t border-white/[0.05]">
-          <div className="pl-3 border-l-2 border-amber-400/30 text-[12.5px] leading-relaxed text-[#a8a8a8] whitespace-pre-wrap font-mono max-h-72 overflow-y-auto">
-            {reasoning || 'Starting reasoning…'}
-          </div>
+        <div className="mt-1.5 pl-3 border-l border-white/[0.12] text-[12.5px] leading-relaxed text-[#8a8a8a] whitespace-pre-wrap max-h-72 overflow-y-auto">
+          {reasoning || 'Thinking…'}
         </div>
       )}
     </div>
