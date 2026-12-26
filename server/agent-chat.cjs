@@ -378,7 +378,16 @@ async function executeTool(name, args, cwd, hooks = {}) {
   }
 }
 
+function trailingTagPrefixLen(str, tag) {
+  const maxCheck = Math.min(str.length, tag.length - 1);
+  for (let len = maxCheck; len >= 1; len--) {
+    if (str.endsWith(tag.slice(0, len))) return len;
+  }
+  return 0;
+}
+
 // Handles BOTH native delta.reasoning_content AND inline <think>...</think> tags cleanly during streaming
+// Emits immediately with ZERO mid-word holdback unless a partial '<think>'/'</think>' prefix is at the tail.
 function createThinkSplitter(onThink, onContent) {
   let inThink = false;
   let pending = '';
@@ -395,8 +404,8 @@ function createThinkSplitter(onThink, onContent) {
           inThink = true;
           continue;
         }
-        // Keep up to 6 trailing chars in case '<think>' is split across SSE chunks
-        const safeLen = pending.length > 6 ? pending.length - 6 : 0;
+        const hold = trailingTagPrefixLen(pending, '<think>');
+        const safeLen = pending.length - hold;
         if (safeLen > 0) {
           onContent(pending.slice(0, safeLen));
           pending = pending.slice(safeLen);
@@ -410,7 +419,8 @@ function createThinkSplitter(onThink, onContent) {
           inThink = false;
           continue;
         }
-        const safeLen = pending.length > 7 ? pending.length - 7 : 0;
+        const hold = trailingTagPrefixLen(pending, '</think>');
+        const safeLen = pending.length - hold;
         if (safeLen > 0) {
           onThink(pending.slice(0, safeLen));
           pending = pending.slice(safeLen);
@@ -609,6 +619,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
             if (d.content) splitter.pushContent(d.content);
 
             if (Array.isArray(d.tool_calls)) {
+              splitter.flush();
               let latestEntry = null;
               for (const tc of d.tool_calls) {
                 const idx = tc.index ?? 0;
