@@ -480,7 +480,8 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       'CRITICAL DELEGATION RULE: You DO have real multi-node delegation tools (`delegate_node`, `dispatch_swarm`, `check_cluster_status`). NEVER claim you are a single AI or that you cannot delegate across nodes!',
       'When the user asks you to work with all nodes, split work across the cluster, or delegate tasks:',
       '1. Immediately call `delegate_node` in parallel (once per GPU: `main`, `dell`, `laptop`, assigning disjoint `files` to each so they never conflict) OR call `dispatch_swarm` for a unified 3-GPU swarm.',
-      '2. After the tool calls succeed, concisely report the exact card IDs, assigned GPU nodes, and files so the user can watch them live on the Kanban board.',
+      '2. Keep each `delegate_node` prompt crisp and concise (2-5 sentences with exact bug symptoms and target files — NEVER write multi-kilobyte essays inside JSON tool arguments).',
+      '3. After the tool calls succeed, concisely report the exact card IDs, assigned GPU nodes, and files so the user can watch them live on the Kanban board.',
     ].join('\n');
 
     if (hasAnyTools) {
@@ -506,7 +507,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
         messages: conv,
         stream: true,
         temperature: body.temperature ?? (enableThinking ? 0.45 : 0.25),
-        max_tokens: body.max_tokens ?? (enableThinking ? 4096 : 2048),
+        max_tokens: Math.max(Number(body.max_tokens) || 0, hasAnyTools ? 8192 : (enableThinking ? 4096 : 2048)),
         chat_template_kwargs: { enable_thinking: enableThinking },
       };
       if (hasAnyTools) {
@@ -597,25 +598,48 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
         break;
       }
 
-      // Append assistant message with tool_calls to conversation
+      // Validate EVERY tool call's JSON arguments before pushing to conv (prevents llama-server HTTP 500 on truncated JSON!)
+      const validCalls = [];
+      const brokenCalls = [];
+      for (const tc of toolCalls) {
+        try {
+          const parsed = tc.arguments && tc.arguments.trim() ? JSON.parse(tc.arguments) : {};
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            validCalls.push({ tc, parsed, cleanJson: JSON.stringify(parsed) });
+          } else {
+            brokenCalls.push(tc);
+          }
+        } catch {
+          brokenCalls.push(tc);
+        }
+      }
+
+      if (validCalls.length === 0) {
+        // Every tool call in this turn was truncated/invalid JSON — do NOT send invalid tool_calls back to llama-server
+        conv.push({ role: 'assistant', content: turnContent || '(Retrying truncated tool call...)' });
+        conv.push({
+          role: 'user',
+          content: `Your tool call JSON for ${brokenCalls.map(b => b.name).join(', ')} was truncated before closing. Re-invoke the tool calls now with shorter, concise arguments (under 400 chars per prompt).`,
+        });
+        continue;
+      }
+
+      // Append assistant message with ONLY guaranteed-valid JSON tool_calls to conversation
       conv.push({
         role: 'assistant',
         content: turnContent || null,
-        tool_calls: toolCalls.map(tc => ({
+        tool_calls: validCalls.map(({ tc, cleanJson }) => ({
           id: tc.id,
           type: 'function',
-          function: { name: tc.name, arguments: tc.arguments || '{}' },
+          function: { name: tc.name, arguments: cleanJson },
         })),
       });
 
-      // Execute each tool call and stream start/result events live
-      for (const tc of toolCalls) {
+      // Execute each valid tool call and stream start/result events live
+      for (const { tc, parsed } of validCalls) {
         if (closed) break;
-        let parsedArgs = {};
-        try { parsedArgs = tc.arguments ? JSON.parse(tc.arguments) : {}; } catch { parsedArgs = { raw: tc.arguments }; }
-
-        sendEv('tool_start', { id: tc.id, name: tc.name, args: parsedArgs });
-        const result = await executeTool(tc.name, parsedArgs, cwd, { createAndRunCard, getClusterSnapshot });
+        sendEv('tool_start', { id: tc.id, name: tc.name, args: parsed });
+        const result = await executeTool(tc.name, parsed, cwd, { createAndRunCard, getClusterSnapshot });
         sendEv('tool_result', {
           id: tc.id,
           name: tc.name,
@@ -630,6 +654,14 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
           tool_call_id: tc.id,
           name: tc.name,
           content: result.output,
+        });
+      }
+
+      // If any trailing call in the same batch got truncated, ask the model to cleanly retry just that remaining call
+      if (brokenCalls.length > 0 && turn < maxTurns - 1) {
+        conv.push({
+          role: 'user',
+          content: `Note: ${validCalls.length} tool call(s) succeeded above, but a trailing call (${brokenCalls.map(b => b.name).join(', ')}) was truncated mid-JSON. Dispatch any remaining task now with concise arguments, then summarize.`,
         });
       }
 

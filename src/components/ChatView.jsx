@@ -11,6 +11,63 @@ import { api } from '../lib/api.js';
 import { MicRecorder, transcribeLocalWav, fetchLocalTtsBlob } from '../lib/audio.js';
 import VoiceModeOverlay from './VoiceModeOverlay.jsx';
 
+function formatElapsed(ms) {
+  const totalSec = Math.max(0, Math.floor((ms || 0) / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+  if (mins > 0) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  return `${secs}s`;
+}
+
+function describeActiveWork(m) {
+  const runningTool = [...(m.toolCalls || [])].reverse().find((t) => t.status === 'running');
+  if (runningTool) {
+    const a = runningTool.args || {};
+    switch (runningTool.name) {
+      case 'read_file': return `Reading ${a.path || 'file'}…`;
+      case 'list_files': return `Listing ${a.dir || 'project files'}…`;
+      case 'search_text': return `Searching "${a.query || ''}"…`;
+      case 'patch_file': return `Editing ${a.path || 'file'}…`;
+      case 'write_file': return `Writing ${a.path || 'file'}…`;
+      case 'run_cmd': return `Running ${String(a.command || 'command').slice(0, 42)}…`;
+      case 'vision_inspect': return 'Inspecting image on Laptop Vision…';
+      case 'delegate_node': return `Delegating to ${String(a.node || 'node').toUpperCase()}…`;
+      case 'dispatch_swarm': return 'Launching 3-GPU Swarm…';
+      case 'check_cluster_status': return 'Checking cluster status…';
+      default: return `Running ${runningTool.name}…`;
+    }
+  }
+  if (m.isThinking) return 'Thinking…';
+  if (m.content && m.content.trim().length > 0) return 'Writing response…';
+  return `Starting on ${m.node ? String(m.node).toUpperCase() : 'local GPU'}…`;
+}
+
+function WorkingStatusBar({ message }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!message?.inProgress) return;
+    const id = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(id);
+  }, [message?.inProgress]);
+
+  if (!message?.inProgress) return null;
+  const elapsed = Math.max(0, now - (message.startedAt || now));
+  const label = describeActiveWork(message);
+
+  return (
+    <div className="mt-2.5 inline-flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-[#171717] border border-white/[0.08] text-xs text-[#c4c4c4]">
+      <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
+      <span className="font-medium text-[#e5e5e5]">Working</span>
+      <span className="text-[#6e6e6e]">·</span>
+      <span className="text-[#b4b4b4] truncate max-w-[340px]">{label}</span>
+      <span className="text-[#6e6e6e]">·</span>
+      <span className="font-mono text-[11px] text-sky-300 tabular-nums">{formatElapsed(elapsed)}</span>
+    </div>
+  );
+}
+
 function ThinkingBlock({ reasoning, thinkingMs, isThinkingNow, defaultOpen }) {
   const [open, setOpen] = useState(defaultOpen || isThinkingNow);
   useEffect(() => {
@@ -22,7 +79,7 @@ function ThinkingBlock({ reasoning, thinkingMs, isThinkingNow, defaultOpen }) {
   const secs = thinkingMs ? `${(thinkingMs / 1000).toFixed(1)}s` : '';
 
   return (
-    <div className="mb-2.5 rounded-2xl bg-[#181818] border border-white/[0.07] overflow-hidden">
+    <div className="mt-2.5 rounded-2xl bg-[#181818] border border-white/[0.07] overflow-hidden">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -339,6 +396,7 @@ export default function ChatView({
       files: attachedCodeFiles.map((f) => f.rel),
     };
     const asstId = 'm_' + (Date.now() + 1);
+    const turnStartedAt = Date.now();
     const asstMsg = {
       id: asstId,
       role: 'assistant',
@@ -346,6 +404,9 @@ export default function ChatView({
       reasoning: '',
       thinkingMs: 0,
       isThinking: false,
+      inProgress: true,
+      startedAt: turnStartedAt,
+      elapsedMs: 0,
       toolCalls: [],
       node: attachedImg ? 'laptop' : model,
       vision: !!attachedImg,
@@ -406,7 +467,7 @@ export default function ChatView({
       enableTools: toolsEnabled && !isVoice && !attachedImg,
       enableDelegation: !attachedImg,
       temperature: isVoice ? 0.45 : (!fastMode ? 0.4 : 0.25),
-      max_tokens: isVoice ? 512 : (!fastMode ? 4096 : 2048),
+      max_tokens: isVoice ? 512 : (toolsEnabled ? 8192 : (!fastMode ? 4096 : 2048)),
     };
 
     let accText = '';
@@ -414,6 +475,7 @@ export default function ChatView({
     let thinkStart = null;
     let thinkingMs = 0;
     let isThinking = false;
+    let inProgress = true;
     let toolCalls = [];
     let routedNode = asstMsg.node;
 
@@ -426,6 +488,9 @@ export default function ChatView({
               reasoning: accReasoning,
               thinkingMs,
               isThinking,
+              inProgress,
+              startedAt: turnStartedAt,
+              elapsedMs: Date.now() - turnStartedAt,
               toolCalls: [...toolCalls],
               node: routedNode,
             }
@@ -505,6 +570,7 @@ export default function ChatView({
       }
 
       isThinking = false;
+      inProgress = false;
       if (!accText && toolCalls.length === 0) accText = '(empty response)';
       pushState(true);
       if (!isVoice && personalization?.autoSpeakInChat && accText) {
@@ -513,6 +579,7 @@ export default function ChatView({
       return accText;
     } catch (err) {
       isThinking = false;
+      inProgress = false;
       if (err.name !== 'AbortError') {
         accText = accText ? `${accText}\n\n**Error:** ${err.message}` : `**Error:** ${err.message}`;
         pushState(true);
@@ -880,13 +947,31 @@ export default function ChatView({
                             Vision
                           </span>
                         )}
-                        {m.toolCalls?.length > 0 && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-medium">
-                            {m.toolCalls.length} tool{m.toolCalls.length === 1 ? '' : 's'}
-                          </span>
-                        )}
                       </div>
 
+                      {m.content ? (
+                        <div className="prose-owui text-[14.5px] text-[#e5e5e5]">
+                          <ReactMarkdown
+                            remarkPlugins={[remarkGfm]}
+                            components={{
+                              code({ inline, className, children, ...props }) {
+                                if (inline || !String(children).includes('\n')) {
+                                  return (
+                                    <code className="px-1.5 py-0.5 rounded-md bg-white/[0.08] text-[13px] text-[#f3f4f6]" {...props}>
+                                      {children}
+                                    </code>
+                                  );
+                                }
+                                return <CodeBlock className={className}>{children}</CodeBlock>;
+                              },
+                            }}
+                          >
+                            {m.content}
+                          </ReactMarkdown>
+                        </div>
+                      ) : null}
+
+                      {/* Activity Trace & Live Working Status appear BELOW the message */}
                       <ThinkingBlock
                         reasoning={m.reasoning}
                         thinkingMs={m.thinkingMs}
@@ -895,7 +980,7 @@ export default function ChatView({
                       />
 
                       {m.toolCalls?.length > 0 && (
-                        <div className="mb-2.5">
+                        <div className="mt-2">
                           {m.toolCalls.map((tc) => (
                             <ToolCallCard
                               key={tc.id}
@@ -907,36 +992,31 @@ export default function ChatView({
                         </div>
                       )}
 
-                      <div className="prose-owui text-[14.5px] text-[#e5e5e5]">
-                        <ReactMarkdown
-                          remarkPlugins={[remarkGfm]}
-                          components={{
-                            code({ inline, className, children, ...props }) {
-                              if (inline || !String(children).includes('\n')) {
-                                return (
-                                  <code className="px-1.5 py-0.5 rounded-md bg-white/[0.08] text-[13px] text-[#f3f4f6]" {...props}>
-                                    {children}
-                                  </code>
-                                );
-                              }
-                              return <CodeBlock className={className}>{children}</CodeBlock>;
-                            },
-                          }}
-                        >
-                          {m.content || (streaming ? '▍' : '')}
-                        </ReactMarkdown>
-                      </div>
-                      {m.content && !streaming && (
-                        <div className="flex items-center gap-1 mt-1.5">
-                          <button
-                            onClick={() => speakMessage(m.id, m.content)}
-                            title="Read aloud with local neural voice"
-                            className={`p-1.5 rounded-lg hover:bg-white/[0.07] transition cursor-pointer ${
-                              speakingMsgId === m.id ? 'text-emerald-400' : 'text-[#7a7a7a] hover:text-white'
-                            }`}
-                          >
-                            <Volume2 className="w-3.5 h-3.5" />
-                          </button>
+                      <WorkingStatusBar message={m} />
+
+                      {!m.inProgress && (m.content || m.toolCalls?.length > 0) && (
+                        <div className="flex items-center gap-2 mt-2 text-[11px] text-[#7a7a7a]">
+                          {m.content && (
+                            <button
+                              onClick={() => speakMessage(m.id, m.content)}
+                              title="Read aloud with local neural voice"
+                              className={`p-1.5 rounded-lg hover:bg-white/[0.07] transition cursor-pointer ${
+                                speakingMsgId === m.id ? 'text-emerald-400' : 'text-[#7a7a7a] hover:text-white'
+                              }`}
+                            >
+                              <Volume2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {m.elapsedMs > 0 && (
+                            <span className="font-mono">
+                              Completed in {formatElapsed(m.elapsedMs)}
+                            </span>
+                          )}
+                          {m.toolCalls?.length > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300/90 font-medium">
+                              {m.toolCalls.length} tool{m.toolCalls.length === 1 ? '' : 's'}
+                            </span>
+                          )}
                         </div>
                       )}
                     </div>
