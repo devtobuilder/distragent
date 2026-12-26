@@ -14,7 +14,8 @@ export default function AgentsView({ agents, cards, onSelectCard }) {
   const [copied, setCopied] = useState(false);
   const [streamFilter, setStreamFilter] = useState('ALL');
   const [thoughtsOnly, setThoughtsOnly] = useState(false);
-  const streamEndRef = useRef(null);
+  const streamBoxRef = useRef(null);
+  const streamPinnedRef = useRef(true);
 
   function copyUrl() {
     navigator.clipboard.writeText('http://127.0.0.1:18000/v1');
@@ -40,7 +41,8 @@ export default function AgentsView({ agents, cards, onSelectCard }) {
   }, [cards, running.length, streamFilter, thoughtsOnly]);
 
   useEffect(() => {
-    streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (!streamPinnedRef.current) return;
+    if (streamBoxRef.current) streamBoxRef.current.scrollTop = streamBoxRef.current.scrollHeight;
   }, [unifiedLogs.length]);
 
   return (
@@ -175,7 +177,14 @@ export default function AgentsView({ agents, cards, onSelectCard }) {
               </button>
             </div>
           </div>
-          <div className="p-4 bg-[#111111] font-mono text-[12px] leading-relaxed max-h-96 overflow-y-auto space-y-1">
+          <div
+            ref={streamBoxRef}
+            onScroll={() => {
+              const el = streamBoxRef.current;
+              if (el) streamPinnedRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 56;
+            }}
+            className="p-4 bg-[#111111] font-mono text-[12px] leading-relaxed max-h-96 overflow-y-auto space-y-1"
+          >
             {unifiedLogs.length === 0 ? (
               <div className="text-xs text-[#676767] py-8 text-center">
                 No thoughts or tool events yet. Run any Kanban card or delegate from Chat to watch live reasoning across Main, Dell &amp; Laptop here.
@@ -205,7 +214,6 @@ export default function AgentsView({ agents, cards, onSelectCard }) {
                 );
               })
             )}
-            <div ref={streamEndRef} />
           </div>
         </div>
       </div>

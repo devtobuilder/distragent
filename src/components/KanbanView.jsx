@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Plus, Play, Square, Trash2, CheckCircle2, Clock, AlertCircle,
   X, Eye, RotateCcw, Terminal, Rocket, Globe, Wrench, FlaskConical,
@@ -61,8 +61,20 @@ export default function KanbanView({
   const [headed, setHeaded] = useState(false);
   const [chFilter, setChFilter] = useState('ALL');
   const [undoMsg, setUndoMsg] = useState('');
+  const logBoxRef = useRef(null);
+  const logPinnedRef = useRef(true);
 
   const selectedCard = cards.find((c) => c.id === selectedCardId) || null;
+
+  useEffect(() => {
+    logPinnedRef.current = true;
+    if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+  }, [selectedCardId]);
+
+  useEffect(() => {
+    if (!logPinnedRef.current) return;
+    if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+  }, [selectedCard?.logs?.length, chFilter]);
 
   async function handleCreate(runNow) {
     if (!prompt.trim() && !title.trim()) return;
@@ -414,7 +426,14 @@ export default function KanbanView({
           </div>
 
           {/* Live Sub-Agent Logs */}
-          <div className="flex-1 overflow-y-auto p-4 bg-[#111111] font-mono text-[12px] leading-relaxed space-y-1">
+          <div
+            ref={logBoxRef}
+            onScroll={() => {
+              const el = logBoxRef.current;
+              if (el) logPinnedRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 56;
+            }}
+            className="flex-1 overflow-y-auto p-4 bg-[#111111] font-mono text-[12px] leading-relaxed space-y-1"
+          >
             {(selectedCard.logs || []).filter((l) => chFilter === 'ALL' || l.ch === chFilter).map((l, idx) => {
               const isThink = /^\s*\[think\]/i.test(l.text || '');
               const isTool = /^\s*->\s/.test(l.text || '');

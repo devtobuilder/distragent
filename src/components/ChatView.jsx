@@ -72,9 +72,16 @@ function WorkingStatusBar({ message }) {
 
 function ThinkingBlock({ reasoning, thinkingMs, isThinkingNow, defaultOpen }) {
   const [open, setOpen] = useState(!!defaultOpen);
+  const boxRef = useRef(null);
+  const pinnedRef = useRef(true);
   useEffect(() => {
     setOpen(!!defaultOpen);
   }, [defaultOpen]);
+
+  useEffect(() => {
+    if (!open || !pinnedRef.current) return;
+    if (boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;
+  }, [open, reasoning?.length]);
 
   if (!reasoning && !isThinkingNow) return null;
   const secs = thinkingMs >= 1000 ? formatElapsed(thinkingMs) : (thinkingMs > 0 ? `${(thinkingMs / 1000).toFixed(1)}s` : '');
@@ -83,7 +90,7 @@ function ThinkingBlock({ reasoning, thinkingMs, isThinkingNow, defaultOpen }) {
     <div className="mt-2">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => { pinnedRef.current = true; setOpen((v) => !v); }}
         className="inline-flex items-center gap-1 text-[13px] text-[#8e8e8e] hover:text-[#c4c4c4] transition cursor-pointer select-none"
       >
         <span className={isThinkingNow ? 'animate-pulse' : ''}>
@@ -98,7 +105,14 @@ function ThinkingBlock({ reasoning, thinkingMs, isThinkingNow, defaultOpen }) {
         )}
       </button>
       {open && (
-        <div className="mt-1.5 pl-3 border-l border-white/[0.12] text-[12.5px] leading-relaxed text-[#8a8a8a] whitespace-pre-wrap max-h-72 overflow-y-auto">
+        <div
+          ref={boxRef}
+          onScroll={() => {
+            const el = boxRef.current;
+            if (el) pinnedRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 48;
+          }}
+          className="mt-1.5 pl-3 border-l border-white/[0.12] text-[12.5px] leading-relaxed text-[#8a8a8a] whitespace-pre-wrap max-h-72 overflow-y-auto"
+        >
           {reasoning || 'Thinking…'}
         </div>
       )}
@@ -170,6 +184,8 @@ function formatActionLabel(tc, linkedCard) {
 function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
   const [open, setOpen] = useState(!!defaultOpen);
   const [now, setNow] = useState(() => Date.now());
+  const logBoxRef = useRef(null);
+  const logPinnedRef = useRef(true);
   useEffect(() => { setOpen(!!defaultOpen); }, [defaultOpen]);
 
   const running = tc.status === 'running';
@@ -185,7 +201,12 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
   }, [workerRunning]);
 
   const label = formatActionLabel(tc, linkedCard);
-  const recentLogs = (linkedCard?.logs || []).slice(-8);
+  const recentLogs = (linkedCard?.logs || []).slice(-60);
+
+  useEffect(() => {
+    if (!open || !logPinnedRef.current) return;
+    if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+  }, [open, linkedCard?.logs?.length]);
 
   const workerElapsedMs = workerRunning && linkedCard?.startedAt
     ? Math.max(0, now - new Date(linkedCard.startedAt).getTime())
@@ -261,7 +282,14 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
           </div>
 
           {linkedCard && recentLogs.length > 0 && (
-            <div className="rounded-xl bg-[#161616] border border-white/[0.06] p-2.5 font-mono text-[11.5px] space-y-0.5 max-h-48 overflow-y-auto">
+            <div
+              ref={logBoxRef}
+              onScroll={() => {
+                const el = logBoxRef.current;
+                if (el) logPinnedRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 48;
+              }}
+              className="rounded-xl bg-[#161616] border border-white/[0.06] p-2.5 font-mono text-[11.5px] space-y-0.5 max-h-48 overflow-y-auto"
+            >
               <div className="text-[10px] uppercase tracking-wider text-[#6e6e6e] mb-1">
                 Live Worker Stream ({linkedCard.logs.length} lines)
               </div>
