@@ -7,6 +7,7 @@ import KanbanView from './components/KanbanView.jsx';
 import AgentsView from './components/AgentsView.jsx';
 import VisionBrowserView from './components/VisionBrowserView.jsx';
 import WorkspaceView from './components/WorkspaceView.jsx';
+import PersonalizationModal from './components/PersonalizationModal.jsx';
 
 function makeEmptyChat(projectId = null) {
   return { id: 'chat_' + Date.now().toString(36), projectId, title: 'New Chat', messages: [], updatedAt: new Date().toISOString() };
@@ -24,6 +25,9 @@ export default function App() {
   const [selectedCardId, setSelectedCardId] = useState(null);
   const [chats, setChats] = useState([]);
   const [activeChatId, setActiveChatId] = useState(null);
+  const [voiceStatus, setVoiceStatus] = useState({ sttReady: false, ttsReady: false, voices: [] });
+  const [personalization, setPersonalization] = useState({ enabled: true, preset: 'balanced', voiceId: 'af_heart', speechSpeed: 1.0 });
+  const [personaOpen, setPersonaOpen] = useState(false);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0] || null;
 
@@ -92,6 +96,8 @@ export default function App() {
     refreshAgents();
     refreshCards();
     loadChats();
+    api.getVoiceStatus().then(setVoiceStatus).catch(() => {});
+    api.getPersonalization().then((d) => { if (d.personalization) setPersonalization(d.personalization); }).catch(() => {});
     const timer = setInterval(refreshAgents, 2500);
 
     const ev = new EventSource('/api/events');
@@ -207,6 +213,14 @@ export default function App() {
     } catch {}
   }
 
+  async function handleSavePersonalization(next) {
+    setPersonalization(next);
+    try {
+      const r = await api.savePersonalization(next);
+      if (r.personalization) setPersonalization(r.personalization);
+    } catch {}
+  }
+
   async function handleLogout() {
     await api.authLogout();
     setAuthInfo({ ...authInfo, authenticated: false });
@@ -231,6 +245,7 @@ export default function App() {
         agents={agents}
         runningCount={runningCount}
         onOpenSecurity={() => setActiveView('workspace')}
+        onOpenPersonalization={() => setPersonaOpen(true)}
       />
 
       <main className="flex-1 min-w-0 h-full overflow-hidden">
@@ -238,6 +253,10 @@ export default function App() {
           <ChatView
             chat={activeChat}
             activeProject={activeProject}
+            personalization={personalization}
+            voiceStatus={voiceStatus}
+            onSavePersonalization={handleSavePersonalization}
+            onOpenPersonalization={() => setPersonaOpen(true)}
             onUpdateChat={handleUpdateChat}
             agents={agents}
             onCreateKanbanAndRun={handleCreateKanbanAndRun}
@@ -274,6 +293,14 @@ export default function App() {
           />
         )}
       </main>
+
+      <PersonalizationModal
+        open={personaOpen}
+        onClose={() => setPersonaOpen(false)}
+        settings={personalization}
+        voices={voiceStatus?.voices || []}
+        onSave={handleSavePersonalization}
+      />
     </div>
   );
 }

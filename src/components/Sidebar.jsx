@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import {
   SquarePen, MessageSquare, KanbanSquare, Cpu, Globe, FolderGit2,
   PanelLeftClose, PanelLeftOpen, Search, Trash2, Lock, Sparkles,
-  FolderOpen, ChevronDown, Plus, Check, X, FolderPlus,
+  FolderOpen, ChevronDown, Plus, Check, X, FolderPlus, SlidersHorizontal,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 
@@ -23,6 +23,7 @@ export default function Sidebar({
   agents,
   runningCount,
   onOpenSecurity,
+  onOpenPersonalization,
 }) {
   const [search, setSearch] = useState('');
   const [projOpen, setProjOpen] = useState(false);
@@ -308,6 +309,15 @@ export default function Sidebar({
             </span>
           </div>
           <span className="text-[10px] font-medium text-[#8e8e8e]">:18000</span>
+        </button>
+
+        <button
+          onClick={onOpenPersonalization}
+          className="w-full px-3 py-1.5 rounded-xl hover:bg-white/[0.05] flex items-center justify-between text-xs text-[#b4b4b4] hover:text-white transition cursor-pointer"
+        >
+          <span className="flex items-center gap-2">
+            <SlidersHorizontal className="w-3.5 h-3.5" /> Personalization &amp; Voice
+          </span>
         </button>
 
         <button

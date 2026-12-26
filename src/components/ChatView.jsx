@@ -4,9 +4,11 @@ import remarkGfm from 'remark-gfm';
 import {
   ArrowUp, Square, Plus, ChevronDown, Sparkles, Copy, Check,
   Eye, Cpu, Rocket, Globe, X, Image as ImageIcon, KanbanSquare,
-  FolderOpen, FileCode2,
+  FolderOpen, FileCode2, Mic, MicOff, AudioLines, Volume2, SlidersHorizontal, Loader2,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
+import { MicRecorder, transcribeLocalWav, fetchLocalTtsBlob } from '../lib/audio.js';
+import VoiceModeOverlay from './VoiceModeOverlay.jsx';
 
 function CodeBlock({ className, children }) {
   const [copied, setCopied] = useState(false);
@@ -52,6 +54,10 @@ const SUGGESTIONS = [
 export default function ChatView({
   chat,
   activeProject,
+  personalization,
+  voiceStatus,
+  onSavePersonalization,
+  onOpenPersonalization,
   onUpdateChat,
   agents,
   onCreateKanbanAndRun,
@@ -67,9 +73,16 @@ export default function ChatView({
   const [streaming, setStreaming] = useState(false);
   const [imageUrl, setImageUrl] = useState(null);
   const [imageName, setImageName] = useState('');
+  const [dictating, setDictating] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [voiceModeOpen, setVoiceModeOpen] = useState(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState(null);
+  const [voiceErr, setVoiceErr] = useState('');
   const abortRef = useRef(null);
   const bottomRef = useRef(null);
   const fileRef = useRef(null);
+  const dictRecRef = useRef(null);
+  const ttsAudioRef = useRef(null);
 
   const messages = chat?.messages || [];
 
@@ -119,9 +132,57 @@ export default function ChatView({
     setStreaming(false);
   }
 
-  async function sendMessage(overrideText = null) {
+  async function toggleDictation() {
+    setVoiceErr('');
+    if (dictating && dictRecRef.current) {
+      setDictating(false);
+      setTranscribing(true);
+      try {
+        const { wav } = await dictRecRef.current.stop();
+        dictRecRef.current = null;
+        const r = await transcribeLocalWav(wav);
+        if (r.text) setInput((prev) => (prev ? `${prev} ${r.text}` : r.text));
+      } catch (e) {
+        setVoiceErr(e.message);
+      } finally {
+        setTranscribing(false);
+      }
+      return;
+    }
+    try {
+      const rec = new MicRecorder();
+      dictRecRef.current = rec;
+      await rec.start({ autoStopOnSilence: false });
+      setDictating(true);
+    } catch (e) {
+      setVoiceErr('Mic error: ' + e.message);
+    }
+  }
+
+  async function speakMessage(msgId, text) {
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current = null;
+      if (speakingMsgId === msgId) { setSpeakingMsgId(null); return; }
+    }
+    setSpeakingMsgId(msgId);
+    try {
+      const blob = await fetchLocalTtsBlob(text, personalization?.voiceId || 'af_heart', personalization?.speechSpeed || 1.0);
+      const url = URL.createObjectURL(blob);
+      const a = new Audio(url);
+      ttsAudioRef.current = a;
+      a.onended = () => { URL.revokeObjectURL(url); ttsAudioRef.current = null; setSpeakingMsgId(null); };
+      a.onerror = () => { URL.revokeObjectURL(url); ttsAudioRef.current = null; setSpeakingMsgId(null); };
+      await a.play();
+    } catch (e) {
+      setVoiceErr(e.message);
+      setSpeakingMsgId(null);
+    }
+  }
+
+  async function sendMessage(overrideText = null, { isVoice = false } = {}) {
     const text = (overrideText ?? input).trim();
-    if ((!text && !imageUrl) || streaming) return;
+    if ((!text && !imageUrl) || streaming) return '';
     if (overrideText == null) setInput('');
 
     const attachedImg = imageUrl;
@@ -154,17 +215,26 @@ export default function ChatView({
     const ctrl = new AbortController();
     abortRef.current = ctrl;
 
-    // Build project-focused system prompt when Focus Project is enabled
-    const apiMsgs = [];
+    // Build personalized + project-focused system prompt
+    const sysParts = ['You are Distragent, a helpful local AI assistant running on the user\'s 3-GPU cluster.'];
+    if (personalization?.enabled !== false) {
+      if (personalization?.nickname) sysParts.push(`Address the user as ${personalization.nickname}.`);
+      if (personalization?.aboutUser) sysParts.push(`About the user: ${personalization.aboutUser}`);
+      if (personalization?.customInstructions) sysParts.push(`Response style instructions: ${personalization.customInstructions}`);
+    }
+    if (isVoice) {
+      sysParts.push('VOICE MODE ACTIVE: Respond naturally in 1-3 short spoken sentences. Avoid markdown tables, bullet lists, or reading raw code aloud.');
+    }
     if (focusProject && activeProject) {
       const mapLines = projectFiles.slice(0, 35).map((f) => `- ${f.rel} (${f.size})${f.exports ? ` -> ${f.exports}` : ''}`).join('\n');
-      let sys = `You are Distragent, a helpful local AI engineering assistant focused on the project "${activeProject.name}" at ${activeProject.path}.\n`;
-      if (mapLines) sys += `\nActive Project Repo Map:\n${mapLines}\n`;
+      sysParts.push(`Focused Project: "${activeProject.name}" at ${activeProject.path}`);
+      if (mapLines) sysParts.push(`Project Repo Map:\n${mapLines}`);
       if (attachedCodeFiles.length > 0) {
-        sys += '\nAttached Project Files:\n' + attachedCodeFiles.map((f) => `\n--- ${f.rel} ---\n${f.content}`).join('\n');
+        sysParts.push('Attached Project Files:\n' + attachedCodeFiles.map((f) => `\n--- ${f.rel} ---\n${f.content}`).join('\n'));
       }
-      apiMsgs.push({ role: 'system', content: sys });
     }
+
+    const apiMsgs = [{ role: 'system', content: sysParts.join('\n\n') }];
 
     for (const m of [...messages, userMsg]) {
       if (m.role === 'user' && m.image) {
@@ -185,8 +255,8 @@ export default function ChatView({
       model: targetModel,
       messages: apiMsgs,
       stream: true,
-      temperature: 0.25,
-      max_tokens: 2048,
+      temperature: isVoice ? 0.45 : 0.25,
+      max_tokens: isVoice ? 320 : 2048,
       ...(fastMode ? { chat_template_kwargs: { enable_thinking: false } } : {}),
     };
 
@@ -227,11 +297,16 @@ export default function ChatView({
       }
       const finalMsgs = nextMsgs.map((m) => (m.id === asstId ? { ...m, content: accText || '(empty response)', node: routedNode } : m));
       onUpdateChat({ ...chat, projectId: activeProject?.id || chat.projectId, title, messages: finalMsgs }, true);
+      if (!isVoice && personalization?.autoSpeakInChat && accText) {
+        speakMessage(asstId, accText);
+      }
+      return accText;
     } catch (err) {
       if (err.name !== 'AbortError') {
         const errMsgs = nextMsgs.map((m) => (m.id === asstId ? { ...m, content: `**Error:** ${err.message}` } : m));
         onUpdateChat({ ...chat, projectId: activeProject?.id || chat.projectId, title, messages: errMsgs }, true);
       }
+      return '';
     } finally {
       setStreaming(false);
     }
@@ -383,17 +458,41 @@ export default function ChatView({
             )}
           </div>
 
-          {streaming ? (
-            <button onClick={stopStream} className="w-8 h-8 rounded-full bg-white text-[#171717] flex items-center justify-center hover:bg-neutral-200 transition cursor-pointer" title="Stop generating">
-              <Square className="w-3.5 h-3.5 fill-current" />
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={toggleDictation}
+              disabled={transcribing}
+              title={dictating ? 'Stop dictating & transcribe locally' : 'Local Voice Dictation (Whisper on Main)'}
+              className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer ${
+                dictating
+                  ? 'bg-red-500 text-white animate-pulse'
+                  : 'text-[#b4b4b4] hover:text-white hover:bg-white/[0.08]'
+              }`}
+            >
+              {transcribing ? <Loader2 className="w-4 h-4 animate-spin" /> : (dictating ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />)}
             </button>
-          ) : (
-            <button onClick={() => sendMessage()} disabled={!input.trim() && !imageUrl} className="w-8 h-8 rounded-full bg-white text-[#171717] disabled:bg-white/20 disabled:text-[#212121] flex items-center justify-center hover:bg-neutral-200 transition cursor-pointer" title="Send message">
-              <ArrowUp className="w-4 h-4 stroke-[2.5]" />
-            </button>
-          )}
+
+            {streaming ? (
+              <button onClick={stopStream} className="w-8 h-8 rounded-full bg-white text-[#171717] flex items-center justify-center hover:bg-neutral-200 transition cursor-pointer" title="Stop generating">
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </button>
+            ) : (input.trim() || imageUrl) ? (
+              <button onClick={() => sendMessage()} className="w-8 h-8 rounded-full bg-white text-[#171717] flex items-center justify-center hover:bg-neutral-200 transition cursor-pointer" title="Send message">
+                <ArrowUp className="w-4 h-4 stroke-[2.5]" />
+              </button>
+            ) : (
+              <button
+                onClick={() => setVoiceModeOpen(true)}
+                title="Start Hands-Free Voice Mode (Local Whisper + Kokoro Neural TTS)"
+                className="px-3 h-8 rounded-full bg-white text-[#171717] hover:bg-neutral-200 flex items-center gap-1.5 text-xs font-semibold transition cursor-pointer"
+              >
+                <AudioLines className="w-4 h-4" /> Voice
+              </button>
+            )}
+          </div>
         </div>
       </div>
+      {voiceErr && <div className="text-center text-xs text-red-300 mt-1.5">{voiceErr}</div>}
       <div className="text-center text-[11px] text-[#6e6e6e] mt-2">
         100% local inference · Focused folder: {activeProject ? activeProject.path : 'None'}
       </div>
@@ -441,6 +540,14 @@ export default function ChatView({
         </div>
 
         <div className="hidden md:flex items-center gap-2">
+          <button
+            onClick={onOpenPersonalization}
+            title="Personalization & Voice Settings"
+            className="px-2.5 py-1 rounded-full bg-[#171717] hover:bg-[#2a2a2a] border border-white/[0.06] flex items-center gap-1.5 text-[11.5px] text-[#b4b4b4] hover:text-white transition cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3 h-3" />
+            <span>{personalization?.preset ? personalization.preset.charAt(0).toUpperCase() + personalization.preset.slice(1) : 'Persona'}</span>
+          </button>
           {agents.map((a) => (
             <div key={a.id} className="px-2.5 py-1 rounded-full bg-[#171717] border border-white/[0.06] flex items-center gap-1.5 text-[11.5px] text-[#b4b4b4]">
               <span className={`w-2 h-2 rounded-full ${a.status === 'idle' ? 'bg-emerald-400' : a.status === 'busy' ? 'bg-amber-400 animate-pulse' : 'bg-red-400'}`} />
@@ -552,6 +659,19 @@ export default function ChatView({
                           {m.content || (streaming ? '▍' : '')}
                         </ReactMarkdown>
                       </div>
+                      {m.content && !streaming && (
+                        <div className="flex items-center gap-1 mt-1.5">
+                          <button
+                            onClick={() => speakMessage(m.id, m.content)}
+                            title="Read aloud with local neural voice"
+                            className={`p-1.5 rounded-lg hover:bg-white/[0.07] transition cursor-pointer ${
+                              speakingMsgId === m.id ? 'text-emerald-400' : 'text-[#7a7a7a] hover:text-white'
+                            }`}
+                          >
+                            <Volume2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -563,6 +683,18 @@ export default function ChatView({
           <div className="px-4 pb-4 pt-2 shrink-0">{composer}</div>
         </>
       )}
+
+      <VoiceModeOverlay
+        open={voiceModeOpen}
+        onClose={() => setVoiceModeOpen(false)}
+        model={activeModelMeta.label}
+        voiceId={personalization?.voiceId || 'af_heart'}
+        speechSpeed={personalization?.speechSpeed || 1.0}
+        voices={voiceStatus?.voices || []}
+        onChangeVoice={(vid) => onSavePersonalization({ ...personalization, voiceId: vid })}
+        activeProject={activeProject}
+        onSendVoiceTurn={(spoken) => sendMessage(spoken, { isVoice: true })}
+      />
     </div>
   );
 }

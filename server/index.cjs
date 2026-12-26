@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const auth = require('./auth.cjs');
+const voice = require('./voice.cjs');
 const { buildRepoMap, createCheckpoint, listCheckpoints, undoCheckpoint } = require('./engine/Repo-Map.cjs');
 const { visionInspect } = require('./engine/Vision-Tool.cjs');
 
@@ -23,6 +24,7 @@ const CONFIG_FILE = path.join(__dirname, 'config.json');
 const CARDS_FILE = path.join(DATA_DIR, 'kanban.json');
 const CHATS_FILE = path.join(DATA_DIR, 'chats.json');
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
+const PERSONALIZATION_FILE = path.join(DATA_DIR, 'personalization.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(SHOTS_DIR, { recursive: true });
@@ -49,6 +51,7 @@ const MIME = {
 let cards = [];
 let chats = [];
 let projects = [];
+let personalization = {};
 const activeProcs = new Map(); // cardId -> ChildProcess
 const sseClients = new Set();
 
@@ -68,6 +71,10 @@ function saveChats() {
 }
 function saveProjects() {
   try { fs.writeFileSync(PROJECTS_FILE, JSON.stringify(projects, null, 2), 'utf8'); }
+  catch {}
+}
+function savePersonalization() {
+  try { fs.writeFileSync(PERSONALIZATION_FILE, JSON.stringify(personalization, null, 2), 'utf8'); }
   catch {}
 }
 
@@ -105,6 +112,17 @@ projects = loadJson(PROJECTS_FILE, [
   { id: 'proj_distragent', name: 'Distragent', path: ROOT_DIR, description: 'Distributed local AI syndicate app', createdAt: new Date().toISOString() },
 ]);
 saveProjects();
+personalization = loadJson(PERSONALIZATION_FILE, {
+  enabled: true,
+  nickname: '',
+  aboutUser: 'I build local AI systems and games on a 3-GPU Windows/Ubuntu cluster.',
+  preset: 'balanced',
+  customInstructions: 'Be clear, practical, and natural. Keep spoken responses concise and conversational.',
+  voiceId: 'af_heart',
+  speechSpeed: 1.0,
+  autoSpeakInChat: false,
+});
+savePersonalization();
 
 function broadcast(event, data) {
   const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -284,6 +302,20 @@ async function resolveTarget(requestedModel, isVision) {
   const online = probes.filter(p => p.online).sort((a, b) => (a.busy - b.busy) || (a.priority - b.priority));
   if (!online.length) throw new Error('All local GPU nodes are offline.');
   return online[0];
+}
+
+function readRawBody(req, maxBytes = 25 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) { reject(new Error('Audio payload too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 function readJsonBody(req) {
@@ -528,12 +560,34 @@ const server = http.createServer(async (req, res) => {
       };
       projects.unshift(proj);
       saveProjects();
+personalization = loadJson(PERSONALIZATION_FILE, {
+  enabled: true,
+  nickname: '',
+  aboutUser: 'I build local AI systems and games on a 3-GPU Windows/Ubuntu cluster.',
+  preset: 'balanced',
+  customInstructions: 'Be clear, practical, and natural. Keep spoken responses concise and conversational.',
+  voiceId: 'af_heart',
+  speechSpeed: 1.0,
+  autoSpeakInChat: false,
+});
+savePersonalization();
       return sendJson(res, 200, { project: proj, projects });
     }
     if (req.method === 'DELETE' && pathname.startsWith('/api/projects/')) {
       const id = pathname.split('/')[3];
       projects = projects.filter(p => p.id !== id);
       saveProjects();
+personalization = loadJson(PERSONALIZATION_FILE, {
+  enabled: true,
+  nickname: '',
+  aboutUser: 'I build local AI systems and games on a 3-GPU Windows/Ubuntu cluster.',
+  preset: 'balanced',
+  customInstructions: 'Be clear, practical, and natural. Keep spoken responses concise and conversational.',
+  voiceId: 'af_heart',
+  speechSpeed: 1.0,
+  autoSpeakInChat: false,
+});
+savePersonalization();
       return sendJson(res, 200, { ok: true, projects });
     }
     if (req.method === 'POST' && pathname === '/api/projects/pick-folder') {
@@ -622,6 +676,46 @@ const server = http.createServer(async (req, res) => {
         cwd: b.cwd || config.defaultWorkspace,
       });
       return sendJson(res, 200, r);
+    }
+
+    // ---- 100% Local Voice (Whisper.cpp STT + Piper Neural TTS on Main CPU) ----
+    if (req.method === 'GET' && pathname === '/api/voice/status') {
+      return sendJson(res, 200, voice.getVoiceStatus());
+    }
+    if (req.method === 'POST' && pathname === '/api/voice/stt') {
+      const wavBuf = await readRawBody(req);
+      if (!wavBuf || wavBuf.length < 100) return sendJson(res, 400, { error: 'Empty audio recording.' });
+      const result = await voice.transcribeWavBuffer(wavBuf);
+      return sendJson(res, 200, result);
+    }
+    if (req.method === 'POST' && pathname === '/api/voice/tts') {
+      const b = await readJsonBody(req);
+      const { wav, ms, voice: usedVoice, engine } = await voice.synthesizeSpeech(
+        b.text || '',
+        b.voice || personalization.voiceId || 'af_heart',
+        b.speed || personalization.speechSpeed || 1.0
+      );
+      res.writeHead(200, {
+        'Content-Type': 'audio/wav',
+        'Content-Length': wav.length,
+        'X-Voice-Ms': String(ms),
+        'X-Voice-Id': usedVoice,
+        'X-Voice-Engine': engine,
+        'Cache-Control': 'no-cache',
+      });
+      res.end(wav);
+      return;
+    }
+
+    // ---- GPT-Style Personalization Settings ----
+    if (req.method === 'GET' && pathname === '/api/personalization') {
+      return sendJson(res, 200, { personalization });
+    }
+    if (req.method === 'POST' && pathname === '/api/personalization') {
+      const b = await readJsonBody(req);
+      personalization = { ...personalization, ...b };
+      savePersonalization();
+      return sendJson(res, 200, { ok: true, personalization });
     }
 
     // ---- A2A Agent Cards & OpenAI-Compatible Proxy ----
