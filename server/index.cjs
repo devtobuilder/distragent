@@ -231,7 +231,7 @@ async function planAutoHealRetry(card, exitCode) {
     } else {
       strategyLabel = 'fast direct-act mode (maxTurns=28)';
     }
-    guidance = 'Previous attempt ran out of turns/tokens while analyzing. Do NOT re-read entire files unnecessarily or over-analyze. Check what is already on disk, apply the exact concrete edits immediately, verify with node --check, and finish cleanly.';
+    guidance = 'Previous attempt ran out of turns/tokens while analyzing. Do NOT re-read already-inspected files. Pick up directly from your previous progress below, complete the exact original task concisely, and stop.';
   } else {
     category = 'execution_error';
     if (nextAttempt >= 2) {
