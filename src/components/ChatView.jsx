@@ -45,26 +45,37 @@ function describeActiveWork(m) {
   return `Starting on ${m.node ? String(m.node).toUpperCase() : 'local GPU'}…`;
 }
 
-function WorkingStatusBar({ message }) {
+function WorkingStatusBar({ message, activeWorkers = [] }) {
+  const isWorking = !!(message?.inProgress || activeWorkers.length > 0);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!message?.inProgress) return;
+    if (!isWorking) return;
     const id = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(id);
-  }, [message?.inProgress]);
+  }, [isWorking]);
 
-  if (!message?.inProgress) return null;
+  if (!isWorking) return null;
   const elapsed = Math.max(0, now - (message.startedAt || now));
-  const label = describeActiveWork(message);
+  let label;
+  if (!message.inProgress && activeWorkers.length > 0) {
+    const nodeNames = [...new Set(activeWorkers.flatMap((c) => c.nodes || [c.node || 'GPU']))]
+      .map((n) => String(n).toUpperCase())
+      .join(', ');
+    label = `${activeWorkers.length} GPU worker${activeWorkers.length === 1 ? '' : 's'} running (${nodeNames})…`;
+  } else {
+    label = describeActiveWork(message);
+  }
 
   return (
     <div className="mt-2.5 inline-flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-[#171717] border border-white/[0.08] text-xs text-[#c4c4c4]">
-      <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
+      <Loader2 className={`w-3.5 h-3.5 animate-spin shrink-0 ${activeWorkers.length > 0 && !message.inProgress ? 'text-amber-300' : 'text-sky-400'}`} />
       <span className="font-medium text-[#e5e5e5]">Working</span>
       <span className="text-[#6e6e6e]">·</span>
-      <span className="text-[#b4b4b4] truncate max-w-[340px]">{label}</span>
+      <span className="text-[#b4b4b4] truncate max-w-[360px]">{label}</span>
       <span className="text-[#6e6e6e]">·</span>
-      <span className="font-mono text-[11px] text-sky-300 tabular-nums">{formatElapsed(elapsed)}</span>
+      <span className={`font-mono text-[11px] tabular-nums ${activeWorkers.length > 0 && !message.inProgress ? 'text-amber-300' : 'text-sky-300'}`}>
+        {formatElapsed(elapsed)}
+      </span>
     </div>
   );
 }
@@ -1030,33 +1041,67 @@ export default function ChatView({
                         </div>
                       )}
 
-                      <WorkingStatusBar message={m} />
+                      {(() => {
+                        const linkedCards = (m.toolCalls || [])
+                          .map((tc) => (tc.cardId ? cards.find((c) => c.id === tc.cardId) : null))
+                          .filter(Boolean);
+                        const activeWorkers = linkedCards.filter((c) => c.status === 'running');
+                        const failedWorkers = linkedCards.filter((c) => c.status === 'failed');
+                        const totalElapsedMs = (() => {
+                          if (linkedCards.length > 0 && m.startedAt) {
+                            const maxEnd = Math.max(
+                              ...linkedCards.map((c) => (c.endedAt ? new Date(c.endedAt).getTime() : 0))
+                            );
+                            if (maxEnd > m.startedAt) return maxEnd - m.startedAt;
+                          }
+                          return m.elapsedMs || 0;
+                        })();
 
-                      {!m.inProgress && (m.content || m.toolCalls?.length > 0) && (
-                        <div className="flex items-center gap-2 mt-2 text-[11px] text-[#7a7a7a]">
-                          {m.content && (
-                            <button
-                              onClick={() => speakMessage(m.id, m.content)}
-                              title="Read aloud with local neural voice"
-                              className={`p-1.5 rounded-lg hover:bg-white/[0.07] transition cursor-pointer ${
-                                speakingMsgId === m.id ? 'text-emerald-400' : 'text-[#7a7a7a] hover:text-white'
-                              }`}
-                            >
-                              <Volume2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                          {m.elapsedMs > 0 && (
-                            <span className="font-mono">
-                              Completed in {formatElapsed(m.elapsedMs)}
-                            </span>
-                          )}
-                          {m.toolCalls?.length > 0 && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300/90 font-medium">
-                              {m.toolCalls.length} tool{m.toolCalls.length === 1 ? '' : 's'}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                        return (
+                          <>
+                            <WorkingStatusBar message={m} activeWorkers={activeWorkers} />
+
+                            {!m.inProgress && activeWorkers.length === 0 && (m.content || m.toolCalls?.length > 0) && (
+                              <div className="flex items-center gap-2 mt-2 text-[11px] text-[#7a7a7a]">
+                                {m.content && (
+                                  <button
+                                    onClick={() => speakMessage(m.id, m.content)}
+                                    title="Read aloud with local neural voice"
+                                    className={`p-1.5 rounded-lg hover:bg-white/[0.07] transition cursor-pointer ${
+                                      speakingMsgId === m.id ? 'text-emerald-400' : 'text-[#7a7a7a] hover:text-white'
+                                    }`}
+                                  >
+                                    <Volume2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {failedWorkers.length > 0 ? (
+                                  <span className="font-mono text-red-300/90">
+                                    Finished with {failedWorkers.length} warning{failedWorkers.length === 1 ? '' : 's'}
+                                    {totalElapsedMs > 0 ? ` · ${formatElapsed(totalElapsedMs)}` : ''}
+                                  </span>
+                                ) : totalElapsedMs > 0 ? (
+                                  <span className="font-mono">
+                                    Completed in {formatElapsed(totalElapsedMs)}
+                                  </span>
+                                ) : null}
+                                {linkedCards.length > 0 ? (
+                                  <span className={`px-1.5 py-0.5 rounded font-medium ${
+                                    failedWorkers.length > 0
+                                      ? 'bg-red-500/10 text-red-300/90'
+                                      : 'bg-emerald-500/10 text-emerald-300/90'
+                                  }`}>
+                                    {linkedCards.length - failedWorkers.length}/{linkedCards.length} node{linkedCards.length === 1 ? '' : 's'} done
+                                  </span>
+                                ) : m.toolCalls?.length > 0 ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300/90 font-medium">
+                                    {m.toolCalls.length} tool{m.toolCalls.length === 1 ? '' : 's'}
+                                  </span>
+                                ) : null}
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
