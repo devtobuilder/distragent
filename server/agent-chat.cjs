@@ -477,7 +477,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
     const enableDelegation = (body.enableDelegation !== false) && !isVision;
     const activeTools = enableTools ? CHAT_TOOLS : (enableDelegation ? SYNDICATE_TOOLS : []);
     const hasAnyTools = activeTools.length > 0;
-    const maxTurns = hasAnyTools ? Math.min(10, Math.max(1, Number(body.maxTurns) || 8)) : 1;
+    const maxTurns = hasAnyTools ? Math.min(20, Math.max(1, Number(body.maxTurns) || 16)) : 1;
 
     sendEv('meta', {
       node: target.id,
@@ -501,6 +501,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       '2. Keep each `delegate_node` prompt crisp and concise (2-5 sentences with exact bug symptoms and target files — NEVER write multi-kilobyte essays inside JSON tool arguments).',
       '3. Once `delegate_node` or `dispatch_swarm` returns `dispatched: true`, do NOT call `check_cluster_status` in the same turn — immediately reply with a concise table of the dispatched Card IDs, GPU nodes, and files so the GPUs can execute immediately.',
       '4. Only call `vision_inspect` when an actual image file path exists on disk.',
+      '5. Be action-oriented: batch related `read_file` calls in parallel (1-2 turns max), then IMMEDIATELY apply fixes with `patch_file` or dispatch workers with `delegate_node`. NEVER stop after only reading files.',
     ].join('\n');
 
     if (hasAnyTools) {
@@ -671,18 +672,20 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
       splitter.flush();
       if (thinkStartedAt && thinkEndedAt) totalThinkMs += Math.max(100, thinkEndedAt - thinkStartedAt);
 
-      if (thinkCapped && !closed && turn < maxTurns - 1) {
+      if (thinkCapped && !closed) {
         // Transition cleanly from capped reasoning straight into direct tool execution / final answer
         const summaryNote = turnThinking.slice(-900).trim();
         conv.push({ role: 'assistant', content: `Plan notes:\n${summaryNote}` });
-        conv.push({ role: 'user', content: 'Now immediately execute the needed tool calls (concise arguments) or give your final response without further reasoning.' });
+        conv.push({ role: 'user', content: 'Now immediately execute the needed tool calls (patch_file / delegate_node) or give your complete final response without further reasoning.' });
         forceNoThinkNext = true;
-        continue;
+        needsClosingSummary = true;
+        if (turn < maxTurns - 1) continue;
+        break;
       }
 
       const toolCalls = Array.from(toolMap.values()).filter(t => t.name);
       if (!useToolsThisTurn || toolCalls.length === 0) {
-        needsClosingSummary = false;
+        if (turnContent.trim().length > 0) needsClosingSummary = false;
         break;
       }
 
