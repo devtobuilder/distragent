@@ -48,6 +48,15 @@ const MIME = {
   '.webp': 'image/webp',
   '.json': 'application/json; charset=utf-8',
   '.ico': 'image/x-icon',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.webm': 'audio/webm',
+  '.flac': 'audio/flac',
+  '.gif': 'image/gif',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
 };
 
 // ---- Persistent Kanban Cards & Chat History ----
@@ -796,6 +805,53 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 500, { error: 'Could not open folder picker: ' + e.message });
       }
     }
+    if (req.method === 'GET' && pathname === '/api/project-file') {
+      const cwd = path.resolve(parsedUrl.searchParams.get('cwd') || config.defaultWorkspace);
+      const rel = String(parsedUrl.searchParams.get('rel') || '').trim().replace(/^[/\\]+/, '');
+      if (!rel) return sendJson(res, 400, { error: 'Missing rel path' });
+      const target = path.resolve(cwd, rel);
+      const allowedRoots = [
+        path.resolve(config.defaultWorkspace).toLowerCase(),
+        ROOT_DIR.toLowerCase(),
+        ...projects.map(p => path.resolve(p.path).toLowerCase()),
+      ];
+      const insideAllowed = allowedRoots.some(r => target.toLowerCase().startsWith(r + path.sep) || target.toLowerCase() === r);
+      if (!insideAllowed || !target.toLowerCase().startsWith(cwd.toLowerCase()) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+        return sendJson(res, 404, { error: 'Media file not found in project.' });
+      }
+      const ext = path.extname(target).toLowerCase();
+      const mime = MIME[ext] || 'application/octet-stream';
+      const stat = fs.statSync(target);
+      const range = req.headers.range;
+      if (range && /^bytes=\d*-\d*$/.test(range)) {
+        const [sStr, eStr] = range.replace('bytes=', '').split('-');
+        const start = sStr ? parseInt(sStr, 10) : 0;
+        const end = eStr ? Math.min(stat.size - 1, parseInt(eStr, 10)) : stat.size - 1;
+        if (start > end || start >= stat.size) {
+          res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+          res.end();
+          return;
+        }
+        res.writeHead(206, {
+          'Content-Type': mime,
+          'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': (end - start) + 1,
+          'Cache-Control': 'no-cache',
+        });
+        fs.createReadStream(target, { start, end }).pipe(res);
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Content-Length': stat.size,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-cache',
+      });
+      fs.createReadStream(target).pipe(res);
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/file-content') {
       const cwd = path.resolve(parsedUrl.searchParams.get('cwd') || config.defaultWorkspace);
       const rel = String(parsedUrl.searchParams.get('rel') || '').trim();
