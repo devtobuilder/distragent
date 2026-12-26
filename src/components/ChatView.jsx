@@ -250,21 +250,28 @@ function extractAudioRefsFromText(text) {
   return [...found];
 }
 
-function InlineAudioPlayer({ rel, cwd }) {
-  const src = `/api/project-file?cwd=${encodeURIComponent(cwd || '')}&rel=${encodeURIComponent(rel)}`;
+function InlineAudioPlayer({ rel, cwd, cacheKey }) {
+  const [audioErr, setAudioErr] = useState(false);
+  const src = `/api/project-file?cwd=${encodeURIComponent(cwd || '')}&rel=${encodeURIComponent(rel)}${cacheKey ? `&v=${encodeURIComponent(cacheKey)}` : ''}`;
   const name = rel.split('/').pop();
   return (
     <div className="mt-2 rounded-2xl bg-[#171717] border border-white/[0.08] px-3 py-2 flex flex-col sm:flex-row sm:items-center gap-2 max-w-md">
       <div className="flex items-center gap-2 min-w-0">
-        <Volume2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+        <Volume2 className={`w-3.5 h-3.5 shrink-0 ${audioErr ? 'text-red-400' : 'text-emerald-400'}`} />
         <span className="text-xs font-mono text-[#e5e5e5] truncate" title={rel}>{name}</span>
       </div>
-      <audio
-        controls
-        preload="metadata"
-        src={src}
-        className="h-8 w-full sm:w-56 shrink-0"
-      />
+      {audioErr ? (
+        <span className="text-[11px] text-red-300">Invalid WAV/audio header — ask Distragent to regenerate via generate_sfx_wav</span>
+      ) : (
+        <audio
+          key={src}
+          controls
+          preload="metadata"
+          src={src}
+          onError={() => setAudioErr(true)}
+          className="h-8 w-full sm:w-56 shrink-0"
+        />
+      )}
     </div>
   );
 }
@@ -1102,91 +1109,92 @@ export default function ChatView({
           className="w-full bg-transparent text-[15px] text-[#ececec] placeholder-[#8e8e8e] resize-none focus:outline-none max-h-44 leading-relaxed"
         />
 
-        <div className="flex items-center justify-between gap-2 pt-2 flex-wrap sm:flex-nowrap">
-          <div className="flex items-center gap-1.5 relative flex-wrap min-w-0">
+        <div className="flex items-center justify-between gap-2 pt-2 flex-nowrap relative">
+          {attachMenuOpen && (
+            <div className="absolute left-0 bottom-11 w-72 max-w-[calc(100vw-3rem)] rounded-2xl bg-[#262626] border border-white/[0.1] shadow-2xl p-1.5 z-50">
+              <button
+                onClick={() => { setAttachMenuOpen(false); fileRef.current?.click(); }}
+                className="w-full px-3 py-2 rounded-xl hover:bg-white/[0.07] text-xs font-medium text-white flex items-center gap-2 cursor-pointer"
+              >
+                <ImageIcon className="w-3.5 h-3.5 text-fuchsia-300" /> Upload Image (Laptop Vision)
+              </button>
+              {activeProject && projectFiles.length > 0 && (
+                <>
+                  <div className="px-3 pt-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#7a7a7a] border-t border-white/[0.06] mt-1">
+                    Pin File from {activeProject.name}
+                  </div>
+                  <div className="max-h-48 overflow-y-auto space-y-0.5">
+                    {projectFiles.map((f) => {
+                      const pinned = pinnedFiles.some((p) => p.rel === f.rel);
+                      return (
+                        <button
+                          key={f.rel}
+                          onClick={() => togglePinFile(f.rel)}
+                          className={`w-full text-left px-3 py-1.5 rounded-lg text-xs flex items-center justify-between transition cursor-pointer ${
+                            pinned ? 'bg-white/[0.1] text-white' : 'hover:bg-white/[0.05] text-[#c4c4c4]'
+                          }`}
+                        >
+                          <span className="truncate flex items-center gap-1.5">
+                            <FileCode2 className="w-3 h-3 text-[#8e8e8e] shrink-0" /> {f.rel}
+                          </span>
+                          {pinned && <Check className="w-3 h-3 text-emerald-400 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5 flex-nowrap min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => handleFile(e.target.files?.[0])} />
             <button
               onClick={() => setAttachMenuOpen(!attachMenuOpen)}
               title="Attach project file or screenshot"
-              className="p-2 rounded-full text-[#b4b4b4] hover:text-white hover:bg-white/[0.08] transition cursor-pointer"
+              className="p-2 rounded-full text-[#b4b4b4] hover:text-white hover:bg-white/[0.08] transition cursor-pointer shrink-0"
             >
               <Plus className="w-4 h-4" />
             </button>
-
-            {attachMenuOpen && (
-              <div className="absolute left-0 bottom-11 w-72 rounded-2xl bg-[#262626] border border-white/[0.1] shadow-2xl p-1.5 z-50">
-                <button
-                  onClick={() => { setAttachMenuOpen(false); fileRef.current?.click(); }}
-                  className="w-full px-3 py-2 rounded-xl hover:bg-white/[0.07] text-xs font-medium text-white flex items-center gap-2 cursor-pointer"
-                >
-                  <ImageIcon className="w-3.5 h-3.5 text-fuchsia-300" /> Upload Image (Laptop Vision)
-                </button>
-                {activeProject && projectFiles.length > 0 && (
-                  <>
-                    <div className="px-3 pt-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#7a7a7a] border-t border-white/[0.06] mt-1">
-                      Pin File from {activeProject.name}
-                    </div>
-                    <div className="max-h-48 overflow-y-auto space-y-0.5">
-                      {projectFiles.map((f) => {
-                        const pinned = pinnedFiles.some((p) => p.rel === f.rel);
-                        return (
-                          <button
-                            key={f.rel}
-                            onClick={() => togglePinFile(f.rel)}
-                            className={`w-full text-left px-3 py-1.5 rounded-lg text-xs flex items-center justify-between transition cursor-pointer ${
-                              pinned ? 'bg-white/[0.1] text-white' : 'hover:bg-white/[0.05] text-[#c4c4c4]'
-                            }`}
-                          >
-                            <span className="truncate flex items-center gap-1.5">
-                              <FileCode2 className="w-3 h-3 text-[#8e8e8e] shrink-0" /> {f.rel}
-                            </span>
-                            {pinned && <Check className="w-3 h-3 text-emerald-400 shrink-0" />}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
 
             {activeProject && (
               <button
                 onClick={() => setFocusProject(!focusProject)}
                 title="Include active project's Repo Map automatically in chat context"
-                className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap max-w-[120px] sm:max-w-none ${
                   focusProject
                     ? 'bg-sky-500/15 border-sky-500/30 text-sky-200'
                     : 'bg-transparent border-white/[0.06] text-[#8e8e8e] hover:text-white'
                 }`}
               >
-                <FolderOpen className="w-3 h-3" /> {activeProject.name}
+                <FolderOpen className="w-3 h-3 shrink-0" /> <span className="truncate">{activeProject.name}</span>
               </button>
             )}
 
             <button
               onClick={() => setFastMode(!fastMode)}
               title={fastMode ? 'Fast direct answers (click to enable live Think reasoning)' : 'Deep Think enabled — streams live model thoughts'}
-              className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap ${
                 !fastMode
                   ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
                   : 'bg-white/[0.06] border-white/[0.1] text-[#c4c4c4] hover:text-white'
               }`}
             >
-              <Brain className="w-3 h-3" />
-              <span>{fastMode ? 'Fast' : 'Deep Think'}</span>
+              <Brain className="w-3 h-3 shrink-0" />
+              <span className="hidden sm:inline">{fastMode ? 'Fast' : 'Deep Think'}</span>
+              <span className="sm:hidden">{fastMode ? 'Fast' : 'Think'}</span>
             </button>
 
             <button
               onClick={() => setToolsEnabled(!toolsEnabled)}
               title={toolsEnabled ? 'Local project tools enabled (read/search/patch/write/run_cmd/vision)' : 'Click to allow local project tool calls in chat'}
-              className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap ${
                 toolsEnabled
                   ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
                   : 'bg-transparent border-white/[0.06] text-[#8e8e8e] hover:text-white'
               }`}
             >
-              <Wrench className="w-3 h-3" />
+              <Wrench className="w-3 h-3 shrink-0" />
               <span>Tools</span>
             </button>
 
@@ -1203,14 +1211,14 @@ export default function ChatView({
                   });
                 }}
                 title="Run this prompt as a 3-GPU Swarm Kanban card in the focused project"
-                className="px-2.5 py-1 rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] text-[#d4d4d4] hover:text-white flex items-center gap-1.5 transition cursor-pointer"
+                className="px-2.5 py-1 rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] text-[#d4d4d4] hover:text-white flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
               >
-                <Rocket className="w-3.5 h-3.5" /> 3-GPU Swarm
+                <Rocket className="w-3.5 h-3.5 shrink-0" /> <span className="hidden sm:inline">3-GPU Swarm</span><span className="sm:hidden">Swarm</span>
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               onClick={toggleDictation}
               disabled={transcribing}
@@ -1491,7 +1499,7 @@ export default function ChatView({
                         return (
                           <div className="mt-1">
                             {mentionedAudio.map((rel) => (
-                              <InlineAudioPlayer key={rel} rel={rel} cwd={activeProject.path} />
+                              <InlineAudioPlayer key={rel} rel={rel} cwd={activeProject.path} cacheKey={m.id} />
                             ))}
                           </div>
                         );

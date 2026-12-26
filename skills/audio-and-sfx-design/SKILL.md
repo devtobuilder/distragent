@@ -7,7 +7,7 @@ tags: [audio, sfx, tts, voice, gamedev, webaudio]
 # Audio, SFX & Voice Asset Creation Playbook
 
 ## 1. Generating Local `.wav` Assets
-- **Game Sound Effects (`generate_sfx_wav`)**: Create crisp 24 kHz 16-bit PCM `.wav` assets locally for `engine_loop`, `nitro_boost`, `tire_skid`, `countdown_beep`, `countdown_go`, `ui_click`, `pickup_chime`, `crash_impact`, `laser`, `explosion`, and `victory_fanfare` (or custom frequency sweeps).
+- **Game Sound Effects (`generate_sfx_wav`)**: ALWAYS use `generate_sfx_wav` (never hand-write RIFF/WAV binary headers in Node/Python scripts!). It generates valid 24 kHz 16-bit PCM `.wav` assets with a guaranteed smooth fade-to-zero ending (`fadeOutSec`, `fadeInSec`, `decay`, `volume`, `durationSec`, `freqStart`, `freqEnd`) for `engine_loop`, `nitro_boost`, `tire_skid`, `countdown_beep`, `countdown_go`, `ui_click`, `pickup_chime`, `crash_impact`, `laser`, `explosion`, and `victory_fanfare`.
 - **Announcer & NPC Voiceovers (`generate_voice_asset`)**: Generate studio-quality neural spoken `.wav` lines on Laptop's RTX 2070 CUDA Kokoro-82M engine (`am_michael` / `am_fenrir` for race announcers, `af_heart` / `af_bella` / `bf_emma` for co-drivers & UI guides).
 
 ## 2. Dynamic Game Audio Wiring

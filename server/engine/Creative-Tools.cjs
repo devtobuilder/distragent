@@ -358,24 +358,26 @@ function encodeWav16(samples, sampleRate = 24000) {
   return buf;
 }
 
-function generateSfxWav(cwd, { outputPath, preset = 'ui_click', durationSec, freqStart, freqEnd }) {
+function generateSfxWav(cwd, { outputPath, preset = 'ui_click', durationSec, freqStart, freqEnd, fadeOutSec, fadeInSec, volume = 1.0, decay }) {
   const sr = 24000;
   const p = String(preset || 'ui_click').toLowerCase();
   const defaultDurs = {
     engine_loop: 2.0, nitro_boost: 1.4, tire_skid: 1.0, countdown_beep: 0.25,
     countdown_go: 0.6, ui_click: 0.08, pickup_chime: 0.45, crash_impact: 0.55,
-    laser: 0.28, explosion: 1.1, victory_fanfare: 1.3,
+    laser: 0.28, explosion: 1.4, victory_fanfare: 1.3,
   };
-  const dur = Math.max(0.05, Math.min(6.0, Number(durationSec) || defaultDurs[p] || 0.5));
+  const dur = Math.max(0.05, Math.min(8.0, Number(durationSec) || defaultDurs[p] || 0.5));
   const n = Math.floor(sr * dur);
   const samples = new Float32Array(n);
+  const vol = Math.max(0.05, Math.min(1.5, Number(volume) || 1.0));
+  const decayRate = Number(decay) > 0 ? Number(decay) : null;
   let phase = 0, phase2 = 0, lp = 0;
   let seed = 1337;
   const rand = () => { seed = (seed * 16807) % 2147483647; return (seed / 1073741823.5) - 1; };
 
   for (let i = 0; i < n; i++) {
     const t = i / sr;
-    const u = i / n;
+    const u = i / Math.max(1, n - 1);
     let val = 0;
 
     if (p === 'engine_loop') {
@@ -388,9 +390,9 @@ function generateSfxWav(cwd, { outputPath, preset = 'ui_click', durationSec, fre
       lp += 0.14 * ((saw * 0.45 + sub * 0.45 + harm) - lp);
       val = lp * 0.85;
     } else if (p === 'nitro_boost') {
-      const f = 140 + u * 520;
+      const f = (Number(freqStart) || 140) + u * ((Number(freqEnd) || 660) - (Number(freqStart) || 140));
       phase += (f / sr) * Math.PI * 2;
-      const env = Math.sin(Math.min(1, u * 6) * Math.PI * 0.5) * (1 - u * 0.65);
+      const env = Math.sin(Math.min(1, u * 6) * Math.PI * 0.5) * Math.pow(1 - u, 1.35);
       lp += 0.22 * (rand() - lp);
       val = (Math.sin(phase) * 0.35 + lp * 0.9) * env;
     } else if (p === 'tire_skid') {
@@ -399,46 +401,74 @@ function generateSfxWav(cwd, { outputPath, preset = 'ui_click', durationSec, fre
       lp += 0.38 * (rand() - lp);
       val = (lp * 0.55 + screech) * env * 0.75;
     } else if (p === 'countdown_beep') {
-      const env = Math.exp(-u * 6);
+      const env = Math.exp(-u * (decayRate || 6)) * (1 - u);
       val = Math.sin(t * 2 * Math.PI * (Number(freqStart) || 520)) * env * 0.75;
     } else if (p === 'countdown_go') {
-      const env = Math.exp(-u * 3.5);
+      const env = Math.exp(-u * (decayRate || 3.5)) * (1 - u);
       val = (Math.sin(t * 2 * Math.PI * 880) * 0.55 + Math.sin(t * 2 * Math.PI * 1320) * 0.35) * env;
     } else if (p === 'pickup_chime') {
       const f = u < 0.35 ? 660 : (u < 0.7 ? 880 : 1320);
-      const env = Math.exp(-u * 4.2);
+      const env = Math.exp(-u * (decayRate || 4.2)) * (1 - u);
       val = (Math.sin(t * 2 * Math.PI * f) * 0.6 + Math.sin(t * 2 * Math.PI * f * 2) * 0.2) * env;
     } else if (p === 'crash_impact' || p === 'explosion') {
-      const env = Math.exp(-u * (p === 'explosion' ? 3.2 : 7.5));
-      const thump = Math.sin(t * 2 * Math.PI * (95 * (1 - u * 0.7))) * 0.7;
+      const rate = decayRate || (p === 'explosion' ? 4.8 : 7.5);
+      const env = Math.exp(-u * rate) * Math.pow(1 - u, 1.5);
+      const baseFreq = Number(freqStart) || (p === 'explosion' ? 110 : 95);
+      const endFreq = Number(freqEnd) || 28;
+      const thump = Math.sin(t * 2 * Math.PI * (baseFreq + (endFreq - baseFreq) * u)) * 0.72;
       lp += (p === 'explosion' ? 0.12 : 0.3) * (rand() - lp);
-      val = (thump + lp * 1.2) * env * 0.9;
+      val = (thump + lp * 1.15) * env * 0.92;
     } else if (p === 'laser') {
       const f = (Number(freqStart) || 1200) * Math.pow(0.15, u);
       phase += (f / sr) * Math.PI * 2;
-      val = Math.sin(phase) * (1 - u) * 0.75;
+      val = Math.sin(phase) * Math.pow(1 - u, 1.2) * 0.75;
     } else if (p === 'victory_fanfare') {
       const notes = [523.25, 659.25, 783.99, 1046.5];
       const idxNote = Math.min(notes.length - 1, Math.floor(u * notes.length));
       const f = notes[idxNote];
       const localU = (u * notes.length) % 1;
-      const env = Math.exp(-localU * 2.6) * (1 - u * 0.25);
+      const env = Math.exp(-localU * 2.6) * (1 - u);
       val = (Math.sin(t * 2 * Math.PI * f) * 0.55 + Math.sin(t * 2 * Math.PI * f * 1.5) * 0.25) * env;
     } else {
-      // ui_click or custom sweep
       const f0 = Number(freqStart) || 900;
       const f1 = Number(freqEnd) || 420;
       const f = f0 + (f1 - f0) * u;
       phase += (f / sr) * Math.PI * 2;
-      val = Math.sin(phase) * Math.exp(-u * 9) * 0.7;
+      val = Math.sin(phase) * Math.exp(-u * (decayRate || 9)) * (1 - u) * 0.7;
     }
-    samples[i] = val;
+    samples[i] = val * vol;
+  }
+
+  // Apply smooth fade-in (anti-click) & guaranteed smooth fade-out to EXACT 0.0 for all non-loop SFX
+  if (p !== 'engine_loop') {
+    const fiSec = Math.max(0.002, Math.min(dur * 0.25, Number(fadeInSec) || 0.005));
+    const foSec = Math.max(0.04, Math.min(dur * 0.85, Number(fadeOutSec) || Math.min(0.45, dur * 0.35)));
+    const fiSamples = Math.min(n, Math.floor(fiSec * sr));
+    const foSamples = Math.min(n, Math.floor(foSec * sr));
+    for (let i = 0; i < fiSamples; i++) {
+      samples[i] *= i / Math.max(1, fiSamples);
+    }
+    const foStart = n - foSamples;
+    for (let i = 0; i < foSamples; i++) {
+      // Smooth raised-cosine fade to exact 0.0 at final sample
+      const frac = i / Math.max(1, foSamples - 1);
+      const gain = 0.5 * (1 + Math.cos(Math.PI * frac));
+      samples[foStart + i] *= gain;
+    }
+    if (n > 0) samples[n - 1] = 0;
   }
 
   const out = safeOutPath(cwd, outputPath || `assets/audio/${p}.wav`);
   const wav = encodeWav16(samples, sr);
   fs.writeFileSync(out, wav);
-  return { ok: true, path: path.relative(cwd, out).replace(/\\/g, '/'), bytes: wav.length, durationSec: dur, preset: p };
+  return {
+    ok: true,
+    path: path.relative(cwd, out).replace(/\\/g, '/'),
+    bytes: wav.length,
+    durationSec: dur,
+    preset: p,
+    endsAtZero: p !== 'engine_loop',
+  };
 }
 
 // ============================================================================
@@ -622,13 +652,17 @@ const CREATIVE_TOOL_SCHEMAS = [
     type: 'function',
     function: {
       name: 'generate_sfx_wav',
-      description: 'Synthesize a clean 24kHz 16-bit PCM .wav game sound effect locally to disk.',
+      description: 'Synthesize a clean 24kHz 16-bit PCM .wav game sound effect locally to disk with guaranteed smooth fade-to-zero ending. ALWAYS use this tool instead of hand-writing RIFF/WAV binary headers.',
       parameters: {
         type: 'object',
         properties: {
-          outputPath: { type: 'string', description: 'Relative output .wav path (e.g. "assets/audio/nitro.wav")' },
+          outputPath: { type: 'string', description: 'Relative output .wav path (e.g. "assets/audio/boom.wav")' },
           preset: { type: 'string', enum: ['engine_loop', 'nitro_boost', 'tire_skid', 'countdown_beep', 'countdown_go', 'ui_click', 'pickup_chime', 'crash_impact', 'laser', 'explosion', 'victory_fanfare'] },
-          durationSec: { type: 'number', description: 'Duration in seconds (0.05 to 6.0)' },
+          durationSec: { type: 'number', description: 'Duration in seconds (0.05 to 8.0)' },
+          fadeOutSec: { type: 'number', description: 'Smooth raised-cosine fade-out duration to exact 0.0 volume (seconds)' },
+          fadeInSec: { type: 'number', description: 'Fade-in duration in seconds (default 0.005)' },
+          decay: { type: 'number', description: 'Exponential decay steepness (higher = faster fade, e.g. 3..10)' },
+          volume: { type: 'number', description: 'Output gain multiplier (0.1..1.5, default 1.0)' },
           freqStart: { type: 'number', description: 'Optional starting frequency in Hz' },
           freqEnd: { type: 'number', description: 'Optional ending frequency in Hz' },
         },
