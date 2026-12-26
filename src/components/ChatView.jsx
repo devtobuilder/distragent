@@ -2,13 +2,126 @@ import React, { useState, useRef, useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
-  ArrowUp, Square, Plus, ChevronDown, Sparkles, Copy, Check,
+  ArrowUp, Square, Plus, ChevronDown, ChevronRight, Sparkles, Copy, Check,
   Eye, Cpu, Rocket, Globe, X, Image as ImageIcon, KanbanSquare,
   FolderOpen, FileCode2, Mic, MicOff, AudioLines, Volume2, SlidersHorizontal, Loader2,
+  Brain, Wrench, Terminal, AlertCircle, CheckCircle2,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { MicRecorder, transcribeLocalWav, fetchLocalTtsBlob } from '../lib/audio.js';
 import VoiceModeOverlay from './VoiceModeOverlay.jsx';
+
+function ThinkingBlock({ reasoning, thinkingMs, isThinkingNow, defaultOpen }) {
+  const [open, setOpen] = useState(defaultOpen || isThinkingNow);
+  useEffect(() => {
+    if (defaultOpen) setOpen(true);
+    else if (isThinkingNow) setOpen(true);
+  }, [defaultOpen, isThinkingNow]);
+
+  if (!reasoning && !isThinkingNow) return null;
+  const secs = thinkingMs ? `${(thinkingMs / 1000).toFixed(1)}s` : '';
+
+  return (
+    <div className="mb-2.5 rounded-2xl bg-[#181818] border border-white/[0.07] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3.5 py-2 flex items-center justify-between text-xs text-[#b4b4b4] hover:text-white hover:bg-white/[0.03] transition cursor-pointer"
+      >
+        <span className="flex items-center gap-2 font-medium">
+          {isThinkingNow ? (
+            <Loader2 className="w-3.5 h-3.5 text-amber-300 animate-spin" />
+          ) : (
+            <Brain className="w-3.5 h-3.5 text-amber-300/90" />
+          )}
+          <span>
+            {isThinkingNow
+              ? `Thinking…${secs ? ` ${secs}` : ''}`
+              : `Thought${secs ? ` for ${secs}` : ''}`}
+          </span>
+          {reasoning && (
+            <span className="text-[10.5px] text-[#7a7a7a] font-mono">
+              ({reasoning.length.toLocaleString()} chars)
+            </span>
+          )}
+        </span>
+        {open ? <ChevronDown className="w-3.5 h-3.5 text-[#8e8e8e]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#8e8e8e]" />}
+      </button>
+      {open && (
+        <div className="px-3.5 pb-3 pt-1 border-t border-white/[0.05]">
+          <div className="pl-3 border-l-2 border-amber-400/30 text-[12.5px] leading-relaxed text-[#a8a8a8] whitespace-pre-wrap font-mono max-h-72 overflow-y-auto">
+            {reasoning || 'Starting reasoning…'}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function summarizeToolArgs(name, args) {
+  if (!args || typeof args !== 'object') return '';
+  if (args.path) return args.path + (args.startLine ? `:${args.startLine}${args.endLine ? '-' + args.endLine : ''}` : '');
+  if (args.command) return args.command;
+  if (args.query) return `"${args.query}"`;
+  if (args.dir) return args.dir;
+  if (args.imagePath) return args.imagePath;
+  const s = JSON.stringify(args);
+  return s === '{}' ? '' : s.slice(0, 70);
+}
+
+function ToolCallCard({ tc, defaultOpen }) {
+  const [open, setOpen] = useState(!!defaultOpen);
+  useEffect(() => { if (defaultOpen) setOpen(true); }, [defaultOpen]);
+
+  const running = tc.status === 'running';
+  const failed = tc.status === 'done' && tc.ok === false;
+  const summary = summarizeToolArgs(tc.name, tc.args);
+
+  return (
+    <div className="mb-2 rounded-xl bg-[#171717] border border-white/[0.08] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-white/[0.03] transition cursor-pointer"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {running ? (
+            <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
+          ) : failed ? (
+            <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          )}
+          <Terminal className="w-3 h-3 text-[#8e8e8e] shrink-0" />
+          <span className="font-mono font-semibold text-[#ececec] shrink-0">{tc.name}</span>
+          {summary && <span className="font-mono text-[11.5px] text-[#8e8e8e] truncate">{summary}</span>}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {tc.ms != null && <span className="text-[10.5px] font-mono text-[#7a7a7a]">{tc.ms}ms</span>}
+          {open ? <ChevronDown className="w-3.5 h-3.5 text-[#8e8e8e]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#8e8e8e]" />}
+        </div>
+      </button>
+      {open && (
+        <div className="px-3 pb-2.5 pt-2 border-t border-white/[0.06] space-y-2 text-[11.5px] font-mono">
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-[#7a7a7a] mb-1">Arguments</div>
+            <pre className="p-2 rounded-lg bg-[#111111] text-[#d4d4d4] overflow-x-auto max-h-40 whitespace-pre-wrap">
+              {JSON.stringify(tc.args || {}, null, 2)}
+            </pre>
+          </div>
+          {tc.output != null && (
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-[#7a7a7a] mb-1">Output</div>
+              <pre className={`p-2 rounded-lg bg-[#111111] overflow-x-auto max-h-56 whitespace-pre-wrap ${failed ? 'text-red-300' : 'text-emerald-200/90'}`}>
+                {tc.output}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function CodeBlock({ className, children }) {
   const [copied, setCopied] = useState(false);
@@ -70,6 +183,8 @@ export default function ChatView({
   const [focusProject, setFocusProject] = useState(true);
   const [input, setInput] = useState('');
   const [fastMode, setFastMode] = useState(true);
+  const [toolsEnabled, setToolsEnabled] = useState(true);
+  const [expandAllActivity, setExpandAllActivity] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [imageUrl, setImageUrl] = useState(null);
   const [imageName, setImageName] = useState('');
@@ -83,8 +198,11 @@ export default function ChatView({
   const fileRef = useRef(null);
   const dictRecRef = useRef(null);
   const ttsAudioRef = useRef(null);
+  const chatRef = useRef(chat);
+  const streamingRef = useRef(false);
 
   const messages = chat?.messages || [];
+  useEffect(() => { chatRef.current = chat; }, [chat]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -129,6 +247,7 @@ export default function ChatView({
 
   function stopStream() {
     abortRef.current?.abort();
+    streamingRef.current = false;
     setStreaming(false);
   }
 
@@ -182,8 +301,11 @@ export default function ChatView({
 
   async function sendMessage(overrideText = null, { isVoice = false } = {}) {
     const text = (overrideText ?? input).trim();
-    if ((!text && !imageUrl) || streaming) return '';
+    if ((!text && !imageUrl) || streamingRef.current) return '';
     if (overrideText == null) setInput('');
+
+    const currentChat = chatRef.current || chat;
+    const currentMsgs = currentChat?.messages || [];
 
     const attachedImg = imageUrl;
     const attachedCodeFiles = [...pinnedFiles];
@@ -203,14 +325,21 @@ export default function ChatView({
       id: asstId,
       role: 'assistant',
       content: '',
+      reasoning: '',
+      thinkingMs: 0,
+      isThinking: false,
+      toolCalls: [],
       node: attachedImg ? 'laptop' : model,
       vision: !!attachedImg,
     };
 
-    const nextMsgs = [...messages, userMsg, asstMsg];
-    const title = chat.title && chat.title !== 'New Chat' ? chat.title : (text || 'Vision Inspection').slice(0, 48);
-    onUpdateChat({ ...chat, projectId: activeProject?.id || chat.projectId, title, messages: nextMsgs });
+    const nextMsgs = [...currentMsgs, userMsg, asstMsg];
+    const title = currentChat.title && currentChat.title !== 'New Chat' ? currentChat.title : (text || 'Vision Inspection').slice(0, 48);
+    const updatedBase = { ...currentChat, projectId: activeProject?.id || currentChat.projectId, title, messages: nextMsgs };
+    chatRef.current = updatedBase;
+    onUpdateChat(updatedBase);
 
+    streamingRef.current = true;
     setStreaming(true);
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -236,7 +365,7 @@ export default function ChatView({
 
     const apiMsgs = [{ role: 'system', content: sysParts.join('\n\n') }];
 
-    for (const m of [...messages, userMsg]) {
+    for (const m of [...currentMsgs, userMsg]) {
       if (m.role === 'user' && m.image) {
         apiMsgs.push({
           role: 'user',
@@ -254,60 +383,126 @@ export default function ChatView({
     const payload = {
       model: targetModel,
       messages: apiMsgs,
-      stream: true,
-      temperature: isVoice ? 0.45 : 0.25,
-      max_tokens: isVoice ? 320 : 2048,
-      ...(fastMode ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+      cwd: activeProject?.path || undefined,
+      enableThinking: !fastMode && !isVoice,
+      enableTools: toolsEnabled && !isVoice && !attachedImg,
+      temperature: isVoice ? 0.45 : (!fastMode ? 0.4 : 0.25),
+      max_tokens: isVoice ? 512 : (!fastMode ? 4096 : 2048),
     };
 
     let accText = '';
+    let accReasoning = '';
+    let thinkStart = null;
+    let thinkingMs = 0;
+    let isThinking = false;
+    let toolCalls = [];
     let routedNode = asstMsg.node;
+
+    const pushState = (persist = false) => {
+      const updated = nextMsgs.map((m) => (
+        m.id === asstId
+          ? {
+              ...m,
+              content: accText,
+              reasoning: accReasoning,
+              thinkingMs,
+              isThinking,
+              toolCalls: [...toolCalls],
+              node: routedNode,
+            }
+          : m
+      ));
+      const nextChat = { ...currentChat, projectId: activeProject?.id || currentChat.projectId, title, messages: updated };
+      chatRef.current = nextChat;
+      onUpdateChat(nextChat, persist);
+    };
+
     try {
-      const res = await fetch('/v1/chat/completions', {
+      const res = await fetch('/api/chat/stream', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal: ctrl.signal,
       });
       if (!res.ok) throw new Error((await res.text()).slice(0, 300));
-      routedNode = res.headers.get('X-Workbench-Node') || routedNode;
+
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
+      let curEvent = 'message';
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
         let nl;
         while ((nl = buf.indexOf('\n')) !== -1) {
-          const line = buf.slice(0, nl).trim();
+          const line = buf.slice(0, nl).replace(/\r$/, '');
           buf = buf.slice(nl + 1);
+          if (line === '') { curEvent = 'message'; continue; }
+          if (line.startsWith('event:')) { curEvent = line.slice(6).trim(); continue; }
           if (!line.startsWith('data:')) continue;
-          const raw = line.slice(5).trim();
-          if (raw === '[DONE]') continue;
-          try {
-            const j = JSON.parse(raw);
-            const d = j.choices?.[0]?.delta;
-            if (d?.content) accText += d.content;
-            else if (d?.reasoning_content && !fastMode) accText += d.reasoning_content;
-            const updated = nextMsgs.map((m) => (m.id === asstId ? { ...m, content: accText, node: routedNode } : m));
-            onUpdateChat({ ...chat, projectId: activeProject?.id || chat.projectId, title, messages: updated }, false);
-          } catch {}
+          let j;
+          try { j = JSON.parse(line.slice(5).trim()); } catch { continue; }
+
+          if (curEvent === 'meta') {
+            routedNode = j.node || routedNode;
+            if (j.thinkingEnabled) { isThinking = true; thinkStart = Date.now(); }
+            pushState(false);
+          } else if (curEvent === 'thinking') {
+            if (!thinkStart) thinkStart = Date.now();
+            isThinking = true;
+            accReasoning += j.delta || '';
+            thinkingMs = Date.now() - thinkStart;
+            pushState(false);
+          } else if (curEvent === 'content') {
+            if (isThinking) {
+              isThinking = false;
+              if (thinkStart) thinkingMs = Date.now() - thinkStart;
+            }
+            accText += j.delta || '';
+            pushState(false);
+          } else if (curEvent === 'tool_start') {
+            if (isThinking) {
+              isThinking = false;
+              if (thinkStart) thinkingMs = Date.now() - thinkStart;
+            }
+            toolCalls = [...toolCalls, { id: j.id, name: j.name, args: j.args, status: 'running', output: null, ok: null, ms: null }];
+            pushState(false);
+          } else if (curEvent === 'tool_result') {
+            toolCalls = toolCalls.map((t) => (
+              t.id === j.id ? { ...t, status: 'done', ok: j.ok, output: j.output, ms: j.ms } : t
+            ));
+            pushState(false);
+          } else if (curEvent === 'done') {
+            isThinking = false;
+            if (j.thinkingMs) thinkingMs = j.thinkingMs;
+            if (j.node) routedNode = j.node;
+          } else if (curEvent === 'error') {
+            throw new Error(j.error || 'Stream error');
+          }
         }
       }
-      const finalMsgs = nextMsgs.map((m) => (m.id === asstId ? { ...m, content: accText || '(empty response)', node: routedNode } : m));
-      onUpdateChat({ ...chat, projectId: activeProject?.id || chat.projectId, title, messages: finalMsgs }, true);
+
+      isThinking = false;
+      if (!accText && toolCalls.length === 0) accText = '(empty response)';
+      pushState(true);
       if (!isVoice && personalization?.autoSpeakInChat && accText) {
         speakMessage(asstId, accText);
       }
       return accText;
     } catch (err) {
+      isThinking = false;
       if (err.name !== 'AbortError') {
-        const errMsgs = nextMsgs.map((m) => (m.id === asstId ? { ...m, content: `**Error:** ${err.message}` } : m));
-        onUpdateChat({ ...chat, projectId: activeProject?.id || chat.projectId, title, messages: errMsgs }, true);
+        accText = accText ? `${accText}\n\n**Error:** ${err.message}` : `**Error:** ${err.message}`;
+        pushState(true);
+      } else {
+        pushState(true);
       }
       return '';
     } finally {
+      streamingRef.current = false;
       setStreaming(false);
     }
   }
@@ -429,13 +624,28 @@ export default function ChatView({
 
             <button
               onClick={() => setFastMode(!fastMode)}
-              className={`px-2.5 py-1 rounded-full text-xs font-medium border transition cursor-pointer ${
-                fastMode
-                  ? 'bg-white/[0.08] border-white/[0.12] text-[#ececec]'
+              title={fastMode ? 'Fast direct answers (click to enable live Think reasoning)' : 'Deep Think enabled — streams live model thoughts'}
+              className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition cursor-pointer ${
+                !fastMode
+                  ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                  : 'bg-white/[0.06] border-white/[0.1] text-[#c4c4c4] hover:text-white'
+              }`}
+            >
+              <Brain className="w-3 h-3" />
+              <span>{fastMode ? 'Fast' : 'Deep Think'}</span>
+            </button>
+
+            <button
+              onClick={() => setToolsEnabled(!toolsEnabled)}
+              title={toolsEnabled ? 'Local project tools enabled (read/search/patch/write/run_cmd/vision)' : 'Click to allow local project tool calls in chat'}
+              className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition cursor-pointer ${
+                toolsEnabled
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
                   : 'bg-transparent border-white/[0.06] text-[#8e8e8e] hover:text-white'
               }`}
             >
-              {fastMode ? 'Fast' : 'Deep Think'}
+              <Wrench className="w-3 h-3" />
+              <span>Tools</span>
             </button>
 
             {input.trim() && (
@@ -462,7 +672,7 @@ export default function ChatView({
             <button
               onClick={toggleDictation}
               disabled={transcribing}
-              title={dictating ? 'Stop dictating & transcribe locally' : 'Local Voice Dictation (Whisper on Main)'}
+              title={dictating ? 'Stop dictating & transcribe locally' : `Local Voice Dictation (Whisper on ${voiceStatus?.backend === 'laptop-gpu-cuda' ? 'Laptop GPU' : 'Main CPU'})`}
               className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer ${
                 dictating
                   ? 'bg-red-500 text-white animate-pulse'
@@ -540,6 +750,18 @@ export default function ChatView({
         </div>
 
         <div className="hidden md:flex items-center gap-2">
+          <button
+            onClick={() => setExpandAllActivity((v) => !v)}
+            title="Expand or collapse all Thinking & Tool Call blocks"
+            className={`px-2.5 py-1 rounded-full border flex items-center gap-1.5 text-[11.5px] transition cursor-pointer ${
+              expandAllActivity
+                ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                : 'bg-[#171717] hover:bg-[#2a2a2a] border-white/[0.06] text-[#b4b4b4] hover:text-white'
+            }`}
+          >
+            <Brain className="w-3 h-3" />
+            <span>{expandAllActivity ? 'Trace: Expanded' : 'Show Trace'}</span>
+          </button>
           <button
             onClick={onOpenPersonalization}
             title="Personalization & Voice Settings"
@@ -630,7 +852,7 @@ export default function ChatView({
                     </div>
                   ) : (
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2 mb-1">
+                      <div className="flex items-center gap-2 mb-1.5">
                         <span className="text-xs font-semibold text-white uppercase tracking-wide">
                           {m.node || 'Local GPU'}
                         </span>
@@ -639,7 +861,28 @@ export default function ChatView({
                             Vision
                           </span>
                         )}
+                        {m.toolCalls?.length > 0 && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-medium">
+                            {m.toolCalls.length} tool{m.toolCalls.length === 1 ? '' : 's'}
+                          </span>
+                        )}
                       </div>
+
+                      <ThinkingBlock
+                        reasoning={m.reasoning}
+                        thinkingMs={m.thinkingMs}
+                        isThinkingNow={!!m.isThinking}
+                        defaultOpen={expandAllActivity}
+                      />
+
+                      {m.toolCalls?.length > 0 && (
+                        <div className="mb-2.5">
+                          {m.toolCalls.map((tc) => (
+                            <ToolCallCard key={tc.id} tc={tc} defaultOpen={expandAllActivity} />
+                          ))}
+                        </div>
+                      )}
+
                       <div className="prose-owui text-[14.5px] text-[#e5e5e5]">
                         <ReactMarkdown
                           remarkPlugins={[remarkGfm]}
@@ -694,7 +937,7 @@ export default function ChatView({
         voiceStatus={voiceStatus}
         onChangeVoice={(vid) => onSavePersonalization({ ...personalization, voiceId: vid })}
         activeProject={activeProject}
-        onSendVoiceTurn={(spoken) => sendMessage(spoken, { isVoice: true })}
+        onSendVoiceTurn={(spoken, opts) => sendMessage(spoken, { isVoice: opts?.isVoice ?? true })}
       />
     </div>
   );

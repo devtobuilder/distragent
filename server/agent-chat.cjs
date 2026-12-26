@@ -1,0 +1,497 @@
+// server/agent-chat.cjs — Streaming Agentic Chat with Real-Time Thinking & Local Tool Execution
+// Streams structured SSE events: meta | thinking | content | tool_start | tool_result | done | error
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { execSync } = require('node:child_process');
+const { visionInspect } = require('./engine/Vision-Tool.cjs');
+
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'release', '.wb-snapshots', '.wb-worktrees', '.electron-stage']);
+
+const CHAT_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: 'List files and subdirectories inside the focused project folder.',
+      parameters: {
+        type: 'object',
+        properties: {
+          dir: { type: 'string', description: 'Relative directory path inside the project (default ".")' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a file from the focused project with line numbers.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'File path relative to project root' },
+          startLine: { type: 'integer', description: 'Optional 1-based start line' },
+          endLine: { type: 'integer', description: 'Optional 1-based end line inclusive' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_text',
+      description: 'Search for a text or regex pattern across files in the focused project.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Text or regex pattern to search for' },
+          dir: { type: 'string', description: 'Optional relative subdirectory (default ".")' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'patch_file',
+      description: 'Replace an exact text snippet inside an existing project file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path inside the project' },
+          old_text: { type: 'string', description: 'Exact existing text to replace' },
+          new_text: { type: 'string', description: 'Replacement text' },
+        },
+        required: ['path', 'old_text', 'new_text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Create or overwrite a file inside the focused project.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path inside the project' },
+          content: { type: 'string', description: 'Full file content' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_cmd',
+      description: 'Run a shell command in the focused project folder (15s timeout).',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Command to run' },
+        },
+        required: ['command'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'vision_inspect',
+      description: 'Inspect a local image or screenshot using the Laptop Vision GPU (Qwen3.5-4B VLM).',
+      parameters: {
+        type: 'object',
+        properties: {
+          imagePath: { type: 'string', description: 'Path to image file (relative to project or absolute)' },
+          prompt: { type: 'string', description: 'Question to ask about the image' },
+        },
+        required: ['imagePath'],
+      },
+    },
+  },
+];
+
+function safeResolve(cwd, relPath) {
+  const base = path.resolve(cwd);
+  const full = path.resolve(base, relPath || '.');
+  if (!full.toLowerCase().startsWith(base.toLowerCase())) {
+    throw new Error(`Path escapes project folder: ${relPath}`);
+  }
+  return full;
+}
+
+function listDirRecursive(root, maxFiles = 120) {
+  const out = [];
+  function walk(dir, depth) {
+    if (depth > 4 || out.length >= maxFiles) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (out.length >= maxFiles) break;
+      if (SKIP_DIRS.has(e.name) || e.name.startsWith('.')) continue;
+      const full = path.join(dir, e.name);
+      const rel = path.relative(root, full).replace(/\\/g, '/');
+      if (e.isDirectory()) {
+        out.push(rel + '/');
+        walk(full, depth + 1);
+      } else {
+        out.push(rel);
+      }
+    }
+  }
+  walk(root, 0);
+  return out;
+}
+
+async function executeTool(name, args, cwd) {
+  const t0 = Date.now();
+  try {
+    if (name === 'list_files') {
+      const target = safeResolve(cwd, args?.dir || '.');
+      if (!fs.existsSync(target)) return { ok: false, output: `Directory not found: ${args?.dir || '.'}`, ms: Date.now() - t0 };
+      const files = listDirRecursive(target, 120);
+      return { ok: true, output: files.join('\n') || '(empty directory)', ms: Date.now() - t0 };
+    }
+
+    if (name === 'read_file') {
+      const target = safeResolve(cwd, args?.path);
+      if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+        return { ok: false, output: `File not found: ${args?.path}`, ms: Date.now() - t0 };
+      }
+      const raw = fs.readFileSync(target, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      const s = Math.max(1, Number(args?.startLine) || 1);
+      const e = Math.min(lines.length, Number(args?.endLine) || Math.min(lines.length, s + 220));
+      const numbered = lines.slice(s - 1, e).map((ln, idx) => `${s + idx}| ${ln}`).join('\n');
+      const suffix = e < lines.length ? `\n... (${lines.length - e} more lines; total ${lines.length})` : '';
+      return { ok: true, output: numbered.slice(0, 12000) + suffix, ms: Date.now() - t0 };
+    }
+
+    if (name === 'search_text') {
+      const target = safeResolve(cwd, args?.dir || '.');
+      const query = String(args?.query || '').trim();
+      if (!query) return { ok: false, output: 'Missing query', ms: Date.now() - t0 };
+      let rx;
+      try { rx = new RegExp(query, 'i'); } catch { rx = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); }
+      const hits = [];
+      const files = listDirRecursive(target, 200).filter(f => !f.endsWith('/'));
+      for (const rel of files) {
+        if (hits.length >= 60) break;
+        const full = path.join(target, rel);
+        try {
+          if (fs.statSync(full).size > 400_000) continue;
+          const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
+          for (let i = 0; i < lines.length && hits.length < 60; i++) {
+            if (rx.test(lines[i])) hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
+          }
+        } catch {}
+      }
+      return { ok: true, output: hits.length ? hits.join('\n') : `No matches for "${query}"`, ms: Date.now() - t0 };
+    }
+
+    if (name === 'patch_file') {
+      const target = safeResolve(cwd, args?.path);
+      if (!fs.existsSync(target)) return { ok: false, output: `File not found: ${args?.path}`, ms: Date.now() - t0 };
+      const cur = fs.readFileSync(target, 'utf8');
+      const oldText = String(args?.old_text ?? '');
+      const newText = String(args?.new_text ?? '');
+      if (!oldText || !cur.includes(oldText)) {
+        return { ok: false, output: `old_text not found in ${args?.path}`, ms: Date.now() - t0 };
+      }
+      const next = cur.replace(oldText, newText);
+      fs.writeFileSync(target, next, 'utf8');
+      return { ok: true, output: `Patched ${args.path} (${oldText.length} -> ${newText.length} chars)`, ms: Date.now() - t0 };
+    }
+
+    if (name === 'write_file') {
+      const target = safeResolve(cwd, args?.path);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const content = String(args?.content ?? '');
+      fs.writeFileSync(target, content, 'utf8');
+      return { ok: true, output: `Wrote ${args.path} (${content.length} bytes)`, ms: Date.now() - t0 };
+    }
+
+    if (name === 'run_cmd') {
+      const command = String(args?.command || '').trim();
+      if (!command) return { ok: false, output: 'Missing command', ms: Date.now() - t0 };
+      try {
+        const out = execSync(command, {
+          cwd,
+          timeout: 15000,
+          maxBuffer: 1024 * 1024,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        return { ok: true, output: (out || '(exit 0, no output)').slice(0, 6000), ms: Date.now() - t0 };
+      } catch (err) {
+        const combined = [err.stdout, err.stderr, err.message].filter(Boolean).join('\n').slice(0, 6000);
+        return { ok: false, output: combined || 'Command failed', ms: Date.now() - t0 };
+      }
+    }
+
+    if (name === 'vision_inspect') {
+      const imgPath = path.isAbsolute(args?.imagePath || '') ? args.imagePath : safeResolve(cwd, args?.imagePath);
+      const r = await visionInspect({ imagePath: imgPath, prompt: args?.prompt || 'Inspect this image carefully.' });
+      return { ok: true, output: r.text || '(no vision output)', ms: Date.now() - t0 };
+    }
+
+    return { ok: false, output: `Unknown tool: ${name}`, ms: Date.now() - t0 };
+  } catch (err) {
+    return { ok: false, output: err.message, ms: Date.now() - t0 };
+  }
+}
+
+// Handles BOTH native delta.reasoning_content AND inline <think>...</think> tags cleanly during streaming
+function createThinkSplitter(onThink, onContent) {
+  let inThink = false;
+  let pending = '';
+
+  function pushContent(chunk) {
+    if (!chunk) return;
+    pending += chunk;
+    while (pending.length > 0) {
+      if (!inThink) {
+        const openIdx = pending.indexOf('<think>');
+        if (openIdx !== -1) {
+          if (openIdx > 0) onContent(pending.slice(0, openIdx));
+          pending = pending.slice(openIdx + 7);
+          inThink = true;
+          continue;
+        }
+        // Keep up to 6 trailing chars in case '<think>' is split across SSE chunks
+        const safeLen = pending.length > 6 ? pending.length - 6 : 0;
+        if (safeLen > 0) {
+          onContent(pending.slice(0, safeLen));
+          pending = pending.slice(safeLen);
+        }
+        break;
+      } else {
+        const closeIdx = pending.indexOf('</think>');
+        if (closeIdx !== -1) {
+          if (closeIdx > 0) onThink(pending.slice(0, closeIdx));
+          pending = pending.slice(closeIdx + 8);
+          inThink = false;
+          continue;
+        }
+        const safeLen = pending.length > 7 ? pending.length - 7 : 0;
+        if (safeLen > 0) {
+          onThink(pending.slice(0, safeLen));
+          pending = pending.slice(safeLen);
+        }
+        break;
+      }
+    }
+  }
+
+  function flush() {
+    if (!pending) return;
+    if (inThink) onThink(pending);
+    else onContent(pending);
+    pending = '';
+  }
+
+  return { pushContent, flush };
+}
+
+async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageContent, defaultWorkspace }) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+
+  let closed = false;
+  const abortCtrl = new AbortController();
+  req.on('close', () => {
+    closed = true;
+    abortCtrl.abort();
+  });
+
+  const sendEv = (event, data) => {
+    if (closed || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    const isVision = hasImageContent(body) || String(body.model || '').toLowerCase().includes('vision');
+    const target = await resolveTarget(body.model, isVision);
+    const cwd = body.cwd && fs.existsSync(body.cwd) ? path.resolve(body.cwd) : defaultWorkspace;
+    const enableThinking = !!body.enableThinking;
+    const enableTools = !!body.enableTools && !isVision;
+    const maxTurns = enableTools ? Math.min(10, Math.max(1, Number(body.maxTurns) || 8)) : 1;
+
+    sendEv('meta', {
+      node: target.id,
+      model: target.model,
+      gpu: target.gpu,
+      vision: isVision,
+      toolsEnabled: enableTools,
+      thinkingEnabled: enableThinking,
+    });
+
+    const conv = Array.isArray(body.messages) ? body.messages.map(m => ({ ...m })) : [];
+    if (enableTools && conv.length > 0 && conv[0].role === 'system') {
+      conv[0].content += `\n\nLOCAL TOOLS ENABLED (cwd: ${cwd}): You may call list_files, read_file, search_text, patch_file, write_file, run_cmd, or vision_inspect when inspecting files, checking code, or taking actions. Only call tools when helpful; otherwise answer directly.`;
+    }
+
+    let totalThinkMs = 0;
+    let turnsUsed = 0;
+
+    for (let turn = 0; turn < maxTurns; turn++) {
+      if (closed) break;
+      turnsUsed++;
+
+      const upstreamBody = {
+        model: target.model,
+        messages: conv,
+        stream: true,
+        temperature: body.temperature ?? (enableThinking ? 0.45 : 0.25),
+        max_tokens: body.max_tokens ?? (enableThinking ? 4096 : 2048),
+        chat_template_kwargs: { enable_thinking: enableThinking },
+      };
+      if (enableTools) {
+        upstreamBody.tools = CHAT_TOOLS;
+        upstreamBody.tool_choice = 'auto';
+      }
+
+      const upstreamRes = await fetch(`http://${target.host}:${target.port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(upstreamBody),
+        signal: abortCtrl.signal,
+      });
+
+      if (!upstreamRes.ok) {
+        const errText = await upstreamRes.text().catch(() => `HTTP ${upstreamRes.status}`);
+        throw new Error(`GPU ${target.id} error (${upstreamRes.status}): ${errText.slice(0, 300)}`);
+      }
+
+      let turnContent = '';
+      let turnThinking = '';
+      let thinkStartedAt = null;
+      let thinkEndedAt = null;
+      const toolMap = new Map(); // index -> { id, name, arguments }
+
+      const emitThink = (delta) => {
+        if (!delta) return;
+        if (!thinkStartedAt) thinkStartedAt = Date.now();
+        thinkEndedAt = Date.now();
+        turnThinking += delta;
+        sendEv('thinking', { delta });
+      };
+      const emitContent = (delta) => {
+        if (!delta) return;
+        turnContent += delta;
+        sendEv('content', { delta });
+      };
+      const splitter = createThinkSplitter(emitThink, emitContent);
+
+      const reader = upstreamRes.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line.startsWith('data:')) continue;
+          const raw = line.slice(5).trim();
+          if (raw === '[DONE]') continue;
+          let j;
+          try { j = JSON.parse(raw); } catch { continue; }
+          const d = j.choices?.[0]?.delta;
+          if (!d) continue;
+
+          if (d.reasoning_content) emitThink(d.reasoning_content);
+          if (d.content) splitter.pushContent(d.content);
+
+          if (Array.isArray(d.tool_calls)) {
+            for (const tc of d.tool_calls) {
+              const idx = tc.index ?? 0;
+              if (!toolMap.has(idx)) {
+                toolMap.set(idx, {
+                  id: tc.id || `call_${turn}_${idx}`,
+                  name: tc.function?.name || '',
+                  arguments: tc.function?.arguments || '',
+                });
+              } else {
+                const cur = toolMap.get(idx);
+                if (tc.id) cur.id = tc.id;
+                if (tc.function?.name) cur.name += tc.function.name;
+                if (tc.function?.arguments) cur.arguments += tc.function.arguments;
+              }
+            }
+          }
+        }
+      }
+
+      splitter.flush();
+      if (thinkStartedAt && thinkEndedAt) totalThinkMs += Math.max(100, thinkEndedAt - thinkStartedAt);
+
+      const toolCalls = Array.from(toolMap.values()).filter(t => t.name);
+      if (!enableTools || toolCalls.length === 0) {
+        break;
+      }
+
+      // Append assistant message with tool_calls to conversation
+      conv.push({
+        role: 'assistant',
+        content: turnContent || null,
+        tool_calls: toolCalls.map(tc => ({
+          id: tc.id,
+          type: 'function',
+          function: { name: tc.name, arguments: tc.arguments || '{}' },
+        })),
+      });
+
+      // Execute each tool call and stream start/result events live
+      for (const tc of toolCalls) {
+        if (closed) break;
+        let parsedArgs = {};
+        try { parsedArgs = tc.arguments ? JSON.parse(tc.arguments) : {}; } catch { parsedArgs = { raw: tc.arguments }; }
+
+        sendEv('tool_start', { id: tc.id, name: tc.name, args: parsedArgs });
+        const result = await executeTool(tc.name, parsedArgs, cwd);
+        sendEv('tool_result', {
+          id: tc.id,
+          name: tc.name,
+          ok: result.ok,
+          output: result.output,
+          ms: result.ms,
+        });
+
+        conv.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          name: tc.name,
+          content: result.output,
+        });
+      }
+
+      // Separate multi-turn thinking visually if the next turn thinks again
+      if (turnThinking && turn < maxTurns - 1) {
+        emitThink('\n\n');
+      }
+    }
+
+    sendEv('done', { node: target.id, thinkingMs: totalThinkMs, turns: turnsUsed });
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      sendEv('error', { error: err.message });
+    }
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+}
+
+module.exports = { handleAgentChatStream };

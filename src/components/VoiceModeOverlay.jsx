@@ -22,6 +22,14 @@ export default function VoiceModeOverlay({
   const recRef = useRef(null);
   const audioRef = useRef(null);
   const aliveRef = useRef(false);
+  const processingRef = useRef(false);
+  const onSendRef = useRef(onSendVoiceTurn);
+  const voiceIdRef = useRef(voiceId);
+  const speedRef = useRef(speechSpeed);
+
+  useEffect(() => { onSendRef.current = onSendVoiceTurn; }, [onSendVoiceTurn]);
+  useEffect(() => { voiceIdRef.current = voiceId; }, [voiceId]);
+  useEffect(() => { speedRef.current = speechSpeed; }, [speechSpeed]);
 
   function cleanupAudio() {
     if (audioRef.current) {
@@ -31,37 +39,41 @@ export default function VoiceModeOverlay({
     }
   }
 
-  async function stopListeningAndProcess() {
-    const rec = recRef.current;
-    if (!rec) return;
-    recRef.current = null;
-    const { wav, durationSec } = await rec.stop();
-    if (!aliveRef.current) return;
+  async function processWav(wav, durationSec, { closingOverlay = false } = {}) {
     if (durationSec < 0.35) {
-      startListening();
+      if (!closingOverlay && aliveRef.current) startListening();
       return;
     }
 
-    setPhase('transcribing');
-    setLevel(0);
+    if (!closingOverlay) {
+      setPhase('transcribing');
+      setLevel(0);
+    }
+
     try {
       const stt = await transcribeLocalWav(wav);
-      if (!aliveRef.current) return;
       const text = (stt.text || '').trim();
       if (!text) {
-        startListening();
+        if (!closingOverlay && aliveRef.current) startListening();
         return;
       }
-      setHeardText(text);
-      setPhase('thinking');
 
-      const assistantReply = await onSendVoiceTurn(text);
-      if (!aliveRef.current) return;
+      if (aliveRef.current && !closingOverlay) {
+        setHeardText(text);
+        setPhase('thinking');
+      }
+
+      // Always send the transcribed speech into the chat even if the user closed Voice Mode mid-turn
+      const stillInVoice = aliveRef.current && !closingOverlay;
+      const assistantReply = await onSendRef.current(text, { isVoice: stillInVoice });
+
+      // If user closed Voice Mode while LLM was responding, let the chat keep the full response and skip TTS/re-listening
+      if (!aliveRef.current || closingOverlay) return;
       setReplyText(assistantReply || '');
 
       if (assistantReply) {
         setPhase('speaking');
-        const wavBlob = await fetchLocalTtsBlob(assistantReply, voiceId, speechSpeed);
+        const wavBlob = await fetchLocalTtsBlob(assistantReply, voiceIdRef.current, speedRef.current);
         if (!aliveRef.current) return;
         const url = URL.createObjectURL(wavBlob);
         const audio = new Audio(url);
@@ -81,10 +93,40 @@ export default function VoiceModeOverlay({
         startListening();
       }
     } catch (e) {
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || closingOverlay) return;
       setErrorMsg(e.message);
       setPhase('error');
     }
+  }
+
+  async function stopListeningAndProcess() {
+    const rec = recRef.current;
+    if (!rec || processingRef.current) return;
+    processingRef.current = true;
+    recRef.current = null;
+    try {
+      const { wav, durationSec } = await rec.stop();
+      await processWav(wav, durationSec, { closingOverlay: !aliveRef.current });
+    } finally {
+      processingRef.current = false;
+    }
+  }
+
+  function handleEndVoiceMode() {
+    // Stop listening & close overlay immediately, but do NOT discard spoken speech or cancel an active chat response
+    aliveRef.current = false;
+    cleanupAudio();
+    const rec = recRef.current;
+    if (rec && !processingRef.current) {
+      recRef.current = null;
+      const hadSpeech = !!rec.heardSpeech;
+      rec.stop().then(({ wav, durationSec }) => {
+        if (hadSpeech && durationSec >= 0.35) {
+          processWav(wav, durationSec, { closingOverlay: true }).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+    onClose();
   }
 
   async function startListening() {
@@ -230,7 +272,7 @@ export default function VoiceModeOverlay({
           </button>
         )}
         <button
-          onClick={onClose}
+          onClick={handleEndVoiceMode}
           className="px-6 py-2.5 rounded-full bg-red-500/20 hover:bg-red-500/35 border border-red-500/35 text-red-200 text-xs font-semibold flex items-center gap-2 transition cursor-pointer"
         >
           <PhoneOff className="w-4 h-4" /> End Voice Mode

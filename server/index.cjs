@@ -12,6 +12,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const auth = require('./auth.cjs');
 const voice = require('./voice.cjs');
+const { handleAgentChatStream } = require('./agent-chat.cjs');
 const { buildRepoMap, createCheckpoint, listCheckpoints, undoCheckpoint } = require('./engine/Repo-Map.cjs');
 const { visionInspect } = require('./engine/Vision-Tool.cjs');
 
@@ -762,6 +763,15 @@ savePersonalization();
         }),
       ];
       return sendJson(res, 200, { object: 'list', data });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/chat/stream') {
+      const body = await readJsonBody(req);
+      return await handleAgentChatStream(req, res, body, {
+        resolveTarget,
+        hasImageContent,
+        defaultWorkspace: config.defaultWorkspace,
+      });
     }
 
     if (req.method === 'POST' && pathname === '/v1/chat/completions') {
