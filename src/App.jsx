@@ -299,6 +299,7 @@ export default function App() {
         onClose={() => setPersonaOpen(false)}
         settings={personalization}
         voices={voiceStatus?.voices || []}
+        voiceStatus={voiceStatus}
         onSave={handleSavePersonalization}
       />
     </div>

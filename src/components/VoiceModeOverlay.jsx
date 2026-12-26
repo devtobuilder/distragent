@@ -9,6 +9,7 @@ export default function VoiceModeOverlay({
   voiceId,
   speechSpeed = 1.0,
   voices,
+  voiceStatus,
   onChangeVoice,
   activeProject,
   onSendVoiceTurn,
@@ -132,12 +133,14 @@ export default function VoiceModeOverlay({
 
   if (!open) return null;
 
+  const onGpu = voiceStatus?.backend === 'laptop-gpu-cuda';
+  const engineLoc = onGpu ? 'Laptop RTX 2070 GPU' : 'Main CPU';
   const orbScale = phase === 'listening' ? 1 + level * 0.28 : (phase === 'speaking' ? 1.12 : 1);
   const phaseLabel = {
     listening: 'Listening… speak naturally (auto-sends on pause)',
-    transcribing: 'Transcribing locally via Whisper on Main CPU…',
+    transcribing: `Transcribing via Whisper on ${engineLoc}…`,
     thinking: `Thinking on ${model}…`,
-    speaking: 'Speaking via local Kokoro Neural TTS (tap orb to interrupt)…',
+    speaking: `Speaking via Kokoro Neural TTS on ${engineLoc} (tap orb to interrupt)…`,
     paused: 'Paused',
     error: errorMsg || 'Voice error',
   }[phase];
@@ -153,7 +156,7 @@ export default function VoiceModeOverlay({
           <div>
             <div className="text-sm font-semibold text-white">Distragent Voice Mode</div>
             <div className="text-xs text-[#8e8e8e]">
-              100% Local Whisper STT + Kokoro Neural TTS {activeProject ? `· ${activeProject.name}` : ''}
+              100% Local Whisper + Kokoro Neural TTS ({engineLoc}) {activeProject ? `· ${activeProject.name}` : ''}
             </div>
           </div>
         </div>

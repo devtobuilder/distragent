@@ -1,11 +1,13 @@
-// server/voice.cjs — 100% Local Speech-to-Text (whisper.cpp) & Studio-Quality Neural TTS (Kokoro-82M + Piper fallback)
-// Runs on Main's 10-core i9 CPU with 0 MB GPU VRAM (leaves RTX 3080 100% free for workbench-code).
+// server/voice.cjs — 100% Local Speech-to-Text & Neural TTS
+// Primary: Offloaded to Laptop RTX 2070 Max-Q GPU via SSH tunnel (http://127.0.0.1:18085 — CUDA Whisper + CUDA Kokoro-82M)
+// Fallback: Main Desktop CPU (whisper.cpp + kokoro-js / Piper) if Laptop GPU voice server is offline.
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const os = require('node:os');
 
+const REMOTE_VOICE_URL = process.env.DISTRAGENT_VOICE_URL || 'http://127.0.0.1:18085';
 const VOICE_DIR = path.resolve(__dirname, '..', 'data', 'voice');
 const WHISPER_DIR = path.join(VOICE_DIR, 'whisper');
 const PIPER_DIR = path.join(VOICE_DIR, 'piper');
@@ -46,22 +48,23 @@ function hasKokoroPkg() {
   try { require.resolve('kokoro-js'); return true; } catch { return false; }
 }
 
+async function probeRemoteGpuVoice() {
+  try {
+    const res = await fetch(`${REMOTE_VOICE_URL}/health`, { signal: AbortSignal.timeout(900) });
+    if (res.ok) return await res.json();
+  } catch {}
+  return null;
+}
+
 async function getKokoro() {
   if (kokoroInstance) return kokoroInstance;
   if (!kokoroLoading) {
     kokoroLoading = (async () => {
       const { KokoroTTS } = await import('kokoro-js');
-      // q8 gives studio-quality voices in ~92 MB RAM with fast CPU inference
-      const tts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
-        dtype: 'q8',
-        device: 'cpu',
-      });
+      const tts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', { dtype: 'q8', device: 'cpu' });
       kokoroInstance = tts;
       return tts;
-    })().catch((err) => {
-      kokoroLoading = null;
-      throw err;
-    });
+    })().catch((err) => { kokoroLoading = null; throw err; });
   }
   return kokoroLoading;
 }
@@ -88,22 +91,24 @@ function encodeFloat32ToWav(samples, sampleRate = 24000) {
   return buf;
 }
 
-function getVoiceStatus() {
+async function getVoiceStatus() {
+  const remote = await probeRemoteGpuVoice();
   const whisperBin = findFile(WHISPER_DIR, 'whisper-cli.exe') || findFile(WHISPER_DIR, 'main.exe');
   const whisperModel = findFile(WHISPER_DIR, 'ggml-base.en.bin');
   const piperBin = findFile(PIPER_DIR, 'piper.exe');
   const kokoroReady = hasKokoroPkg();
   const piperList = piperBin ? PIPER_VOICES.filter(v => !!findFile(PIPER_DIR, v.file)) : [];
   const voices = [
-    ...(kokoroReady ? KOKORO_VOICES : []),
+    ...((remote || kokoroReady) ? KOKORO_VOICES : []),
     ...piperList.map(({ id, engine, label }) => ({ id, engine, label })),
   ];
   return {
-    sttReady: Boolean(whisperBin && whisperModel),
+    sttReady: Boolean(remote || (whisperBin && whisperModel)),
     ttsReady: voices.length > 0,
-    kokoroInstalled: kokoroReady,
-    kokoroLoaded: Boolean(kokoroInstance),
-    sttModel: whisperModel ? path.basename(whisperModel) : null,
+    backend: remote ? 'laptop-gpu-cuda' : 'main-cpu-fallback',
+    remoteGpu: remote,
+    sttModel: remote ? remote.stt : (whisperModel ? path.basename(whisperModel) : null),
+    ttsModel: remote ? remote.tts : (kokoroReady ? 'kokoro-js (cpu)' : 'piper'),
     voices,
   };
 }
@@ -121,33 +126,42 @@ function cleanForSpeech(raw) {
     .slice(0, 1400);
 }
 
-function transcribeWavBuffer(wavBuffer) {
+async function transcribeWavBuffer(wavBuffer) {
+  // 1. Try Laptop RTX 2070 Max-Q CUDA Whisper server first (~50-100ms, 0% Main CPU)
+  try {
+    const t0 = Date.now();
+    const res = await fetch(`${REMOTE_VOICE_URL}/stt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: wavBuffer,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.ok) {
+      const d = await res.json();
+      return { text: (d.text || '').trim(), ms: d.ms ?? (Date.now() - t0), device: d.device || 'laptop-cuda' };
+    }
+  } catch {}
+
+  // 2. Local Main CPU whisper.cpp fallback
   return new Promise((resolve, reject) => {
     const whisperBin = findFile(WHISPER_DIR, 'whisper-cli.exe') || findFile(WHISPER_DIR, 'main.exe');
     const whisperModel = findFile(WHISPER_DIR, 'ggml-base.en.bin');
     if (!whisperBin || !whisperModel) {
-      return reject(new Error('Local Whisper STT is not installed in data/voice/whisper.'));
+      return reject(new Error('Voice STT offline (Laptop GPU :18085 and local Whisper unavailable).'));
     }
     const tmpWav = path.join(os.tmpdir(), `distragent_stt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`);
     fs.writeFileSync(tmpWav, wavBuffer);
-
     const t0 = Date.now();
-    const args = ['-m', whisperModel, '-f', tmpWav, '-nt', '-np', '-t', '8', '-l', 'en'];
-    const proc = spawn(whisperBin, args, { cwd: path.dirname(whisperBin), windowsHide: true });
-    let stdout = '';
-    let stderr = '';
+    const proc = spawn(whisperBin, ['-m', whisperModel, '-f', tmpWav, '-nt', '-np', '-t', '8', '-l', 'en'], { cwd: path.dirname(whisperBin), windowsHide: true });
+    let stdout = '', stderr = '';
     proc.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     proc.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
     proc.on('error', (err) => { try { fs.unlinkSync(tmpWav); } catch {} reject(err); });
     proc.on('close', (code) => {
       try { fs.unlinkSync(tmpWav); } catch {}
       if (code !== 0) return reject(new Error(`whisper-cli failed (${code}): ${stderr.slice(0, 300)}`));
-      const text = stdout
-        .replace(/\[BLANK_AUDIO\]/gi, '')
-        .replace(/\((?:silence|inaudible|music|applause)\)/gi, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      resolve({ text, ms: Date.now() - t0 });
+      const text = stdout.replace(/\[BLANK_AUDIO\]/gi, '').replace(/\((?:silence|inaudible|music|applause)\)/gi, '').replace(/\s+/g, ' ').trim();
+      resolve({ text, ms: Date.now() - t0, device: 'main-cpu' });
     });
   });
 }
@@ -159,24 +173,17 @@ function synthesizePiper(spoken, voiceId) {
     const chosen = PIPER_VOICES.find(v => v.id === voiceId) || PIPER_VOICES[0];
     const modelPath = findFile(PIPER_DIR, chosen.file) || findFile(PIPER_DIR, PIPER_VOICES[0].file);
     if (!modelPath) return reject(new Error(`Piper voice model not found: ${chosen.file}`));
-
     const tmpOut = path.join(os.tmpdir(), `distragent_tts_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`);
     const t0 = Date.now();
-    const proc = spawn(piperBin, ['--model', modelPath, '--output_file', tmpOut], {
-      cwd: path.dirname(piperBin),
-      windowsHide: true,
-    });
+    const proc = spawn(piperBin, ['--model', modelPath, '--output_file', tmpOut], { cwd: path.dirname(piperBin), windowsHide: true });
     let stderr = '';
     proc.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
     proc.on('error', (err) => { try { fs.unlinkSync(tmpOut); } catch {} reject(err); });
     proc.on('close', (code) => {
-      if (code !== 0 || !fs.existsSync(tmpOut)) {
-        try { fs.unlinkSync(tmpOut); } catch {}
-        return reject(new Error(`piper failed (${code}): ${stderr.slice(0, 300)}`));
-      }
+      if (code !== 0 || !fs.existsSync(tmpOut)) { try { fs.unlinkSync(tmpOut); } catch {} return reject(new Error(`piper failed (${code}): ${stderr.slice(0, 300)}`)); }
       const wav = fs.readFileSync(tmpOut);
       try { fs.unlinkSync(tmpOut); } catch {}
-      resolve({ wav, ms: Date.now() - t0, voice: chosen.id, engine: 'piper' });
+      resolve({ wav, ms: Date.now() - t0, voice: chosen.id, engine: 'main-piper-cpu' });
     });
     proc.stdin.write(spoken + '\n');
     proc.stdin.end();
@@ -188,19 +195,42 @@ async function synthesizeSpeech(text, voiceId = 'af_heart', speed = 1.0) {
   if (!spoken) throw new Error('No speakable text provided.');
 
   const isPiper = String(voiceId || '').startsWith('piper_');
+
+  // 1. Try Laptop RTX 2070 Max-Q CUDA Kokoro-82M server first (~80-180ms, 0% Main CPU)
+  if (!isPiper) {
+    try {
+      const t0 = Date.now();
+      const res = await fetch(`${REMOTE_VOICE_URL}/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: spoken, voice: voiceId, speed: Number(speed) || 1.0 }),
+        signal: AbortSignal.timeout(25000),
+      });
+      if (res.ok) {
+        const wav = Buffer.from(await res.arrayBuffer());
+        return {
+          wav,
+          ms: Number(res.headers.get('x-voice-ms')) || (Date.now() - t0),
+          voice: res.headers.get('x-voice-id') || voiceId,
+          engine: res.headers.get('x-voice-engine') || 'laptop-kokoro-cuda',
+        };
+      }
+    } catch {}
+  }
+
+  // 2. Fallback to Main CPU Kokoro-js
   if (!isPiper && hasKokoroPkg()) {
     try {
       const t0 = Date.now();
       const tts = await getKokoro();
       const validVoice = KOKORO_VOICES.some(v => v.id === voiceId) ? voiceId : 'af_heart';
       const audio = await tts.generate(spoken, { voice: validVoice, speed: Math.max(0.75, Math.min(1.4, Number(speed) || 1.0)) });
-      const wav = encodeFloat32ToWav(audio.audio, audio.sampling_rate || 24000);
-      return { wav, ms: Date.now() - t0, voice: validVoice, engine: 'kokoro' };
+      return { wav: encodeFloat32ToWav(audio.audio, audio.sampling_rate || 24000), ms: Date.now() - t0, voice: validVoice, engine: 'main-kokoro-cpu' };
     } catch (err) {
-      console.warn('[voice] Kokoro failed, falling back to Piper:', err.message);
+      console.warn('[voice] Main CPU Kokoro fallback failed:', err.message);
     }
   }
   return await synthesizePiper(spoken, voiceId);
 }
 
-module.exports = { getVoiceStatus, transcribeWavBuffer, synthesizeSpeech, cleanForSpeech, getKokoro };
+module.exports = { getVoiceStatus, transcribeWavBuffer, synthesizeSpeech, cleanForSpeech };

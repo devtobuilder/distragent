@@ -10,7 +10,7 @@ export const PERSONA_PRESETS = [
   { id: 'custom', name: 'Custom', desc: 'Your own rules below', instructions: '' },
 ];
 
-export default function PersonalizationModal({ open, onClose, settings, voices, onSave }) {
+export default function PersonalizationModal({ open, onClose, settings, voices, voiceStatus, onSave }) {
   const [form, setForm] = useState(settings || {});
   const [previewing, setPreviewing] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
@@ -34,9 +34,10 @@ export default function PersonalizationModal({ open, onClose, settings, voices, 
     setPreviewing(true);
     setErr('');
     try {
+      const onGpu = voiceStatus?.backend === 'laptop-gpu-cuda';
       const sample = form.nickname
-        ? `Hey ${form.nickname}! I'm running 100% locally on your desktop. Ready whenever you want to build.`
-        : `Hey there! Distragent voice mode is running 100% locally on your desktop. Ready whenever you want to build.`;
+        ? `Hey ${form.nickname}! I'm running 100% locally on your ${onGpu ? 'laptop GPU' : 'desktop'}. Ready whenever you want to build.`
+        : `Hey there! Distragent voice mode is running 100% locally on your ${onGpu ? 'laptop GPU' : 'desktop'}. Ready whenever you want to build.`;
       const blob = await fetchLocalTtsBlob(sample, form.voiceId || 'af_heart', form.speechSpeed || 1.0);
       const url = URL.createObjectURL(blob);
       const a = new Audio(url);
@@ -119,7 +120,16 @@ export default function PersonalizationModal({ open, onClose, settings, voices, 
           {/* Voice Picker + Preview */}
           <div className="rounded-2xl bg-[#171717] border border-white/[0.07] p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <div className="text-xs font-semibold text-white">Local Neural Voice (Main Desktop CPU)</div>
+              <div className="flex items-center gap-2">
+                <div className="text-xs font-semibold text-white">Local Neural Voice</div>
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                  voiceStatus?.backend === 'laptop-gpu-cuda'
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/25'
+                    : 'bg-white/[0.06] text-[#9b9b9b] border border-white/[0.08]'
+                }`}>
+                  {voiceStatus?.backend === 'laptop-gpu-cuda' ? 'Laptop RTX 2070 GPU' : 'Main CPU Fallback'}
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={previewVoice}

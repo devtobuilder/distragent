@@ -678,9 +678,9 @@ savePersonalization();
       return sendJson(res, 200, r);
     }
 
-    // ---- 100% Local Voice (Whisper.cpp STT + Piper Neural TTS on Main CPU) ----
+    // ---- 100% Local Voice (Laptop CUDA GPU primary + Main CPU fallback) ----
     if (req.method === 'GET' && pathname === '/api/voice/status') {
-      return sendJson(res, 200, voice.getVoiceStatus());
+      return sendJson(res, 200, await voice.getVoiceStatus());
     }
     if (req.method === 'POST' && pathname === '/api/voice/stt') {
       const wavBuf = await readRawBody(req);

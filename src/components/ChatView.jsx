@@ -691,6 +691,7 @@ export default function ChatView({
         voiceId={personalization?.voiceId || 'af_heart'}
         speechSpeed={personalization?.speechSpeed || 1.0}
         voices={voiceStatus?.voices || []}
+        voiceStatus={voiceStatus}
         onChangeVoice={(vid) => onSavePersonalization({ ...personalization, voiceId: vid })}
         activeProject={activeProject}
         onSendVoiceTurn={(spoken) => sendMessage(spoken, { isVoice: true })}
