@@ -74,18 +74,6 @@ function WorkingStatusBar({ message, activeWorkers = [], onStopAll }) {
       <span className="animate-pulse">Working · {label}</span>
       <span className="opacity-60">·</span>
       <span className="tabular-nums opacity-85">{formatElapsed(elapsed)}</span>
-      {onStopAll && (
-        <>
-          <span className="opacity-60">·</span>
-          <button
-            type="button"
-            onClick={onStopAll}
-            className="text-[12px] text-red-400/80 hover:text-red-300 underline underline-offset-2 transition cursor-pointer"
-          >
-            {activeWorkers.length > 1 ? 'stop all' : 'stop'}
-          </button>
-        </>
-      )}
     </div>
   );
 }
@@ -233,46 +221,38 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, onStopCard, linkedCar
             <ChevronRight className="w-3.5 h-3.5 opacity-70 shrink-0" />
           )}
         </button>
-
-        {tc.cardId && onOpenKanbanCard && (
-          <button
-            type="button"
-            onClick={() => onOpenKanbanCard(tc.cardId)}
-            className="text-[11.5px] text-[#7a7a7a] hover:text-[#e5e5e5] underline underline-offset-2 transition cursor-pointer"
-          >
-            {workerRunning ? 'watch live' : 'open card'}
-          </button>
-        )}
-        {tc.cardId && workerRunning && onStopCard && (
-          <button
-            type="button"
-            onClick={() => onStopCard(tc.cardId)}
-            className="text-[11.5px] text-red-400/80 hover:text-red-300 underline underline-offset-2 transition cursor-pointer"
-          >
-            stop
-          </button>
-        )}
       </div>
 
       {/* Distinct structured breakdown when expanded */}
       {open && (
         <div className="mt-2 ml-0.5 pl-3.5 border-l-2 border-white/[0.12] space-y-2.5 text-[12px]">
-          <div className="flex items-center gap-2 text-[11px] font-mono text-[#7a7a7a] flex-wrap">
-            <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[#c4c4c4]">{tc.name}</span>
-            {linkedCard && (
-              <span className={`px-1.5 py-0.5 rounded uppercase font-semibold text-[10px] ${
-                workerRunning
-                  ? 'bg-amber-500/15 text-amber-300'
-                  : workerDone
-                  ? 'bg-emerald-500/15 text-emerald-300'
-                  : workerFailed
-                  ? 'bg-red-500/15 text-red-300'
-                  : 'bg-white/[0.05] text-[#9b9b9b]'
-              }`}>
-                {linkedCard.node} · {linkedCard.status}
-              </span>
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[#7a7a7a] flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[#c4c4c4]">{tc.name}</span>
+              {linkedCard && (
+                <span className={`px-1.5 py-0.5 rounded uppercase font-semibold text-[10px] ${
+                  workerRunning
+                    ? 'bg-amber-500/15 text-amber-300'
+                    : workerDone
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : workerFailed
+                    ? 'bg-red-500/15 text-red-300'
+                    : 'bg-white/[0.05] text-[#9b9b9b]'
+                }`}>
+                  {linkedCard.node} · {linkedCard.status}
+                </span>
+              )}
+              {tc.ms != null && <span>{tc.ms}ms</span>}
+            </div>
+            {tc.cardId && onOpenKanbanCard && (
+              <button
+                type="button"
+                onClick={() => onOpenKanbanCard(tc.cardId)}
+                className="px-2 py-0.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-[10.5px] font-sans font-medium text-[#d4d4d4] hover:text-white flex items-center gap-1 transition cursor-pointer"
+              >
+                <KanbanSquare className="w-3 h-3" /> Open in Kanban
+              </button>
             )}
-            {tc.ms != null && <span>{tc.ms}ms</span>}
           </div>
 
           {linkedCard && recentLogs.length > 0 && (
