@@ -224,7 +224,7 @@ async function executeTool(name, args, cwd, hooks = {}) {
         node,
         cwd,
         files,
-        noThink: true,
+        noThink: false,
         runNow: true,
       });
       return {
@@ -256,7 +256,7 @@ async function executeTool(name, args, cwd, hooks = {}) {
         node: 'auto',
         cwd,
         files,
-        noThink: true,
+        noThink: false,
         worktree: true,
         runNow: true,
       });
@@ -519,6 +519,8 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
     let forceNoThinkNext = false;
     let finalizeAfterDispatch = false;
     let emittedAnyContent = false;
+    let needsClosingSummary = false;
+    const dispatchedSummary = [];
     const MAX_THINK_CHARS = Number(body.maxThinkChars) || 2600;
 
     for (let turn = 0; turn < maxTurns; turn++) {
@@ -680,6 +682,7 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
 
       const toolCalls = Array.from(toolMap.values()).filter(t => t.name);
       if (!useToolsThisTurn || toolCalls.length === 0) {
+        needsClosingSummary = false;
         break;
       }
 
@@ -726,7 +729,15 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
         if (closed) break;
         sendEv('tool_start', { id: tc.id, name: tc.name, args: parsed });
         const result = await executeTool(tc.name, parsed, cwd, { createAndRunCard, getClusterSnapshot });
-        if (result.ok && result.cardId) dispatchedCardThisTurn = true;
+        if (result.ok && result.cardId) {
+          dispatchedCardThisTurn = true;
+          dispatchedSummary.push({
+            cardId: result.cardId,
+            node: parsed?.node || (tc.name === 'dispatch_swarm' ? 'main+dell+laptop' : 'auto'),
+            title: parsed?.title || tc.name,
+            files: parsed?.files || [],
+          });
+        }
         sendEv('tool_result', {
           id: tc.id,
           name: tc.name,
@@ -744,6 +755,8 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
         });
       }
 
+      needsClosingSummary = true;
+
       // If any trailing call in the same batch got truncated, ask the model to cleanly retry just that remaining call
       if (brokenCalls.length > 0 && turn < maxTurns - 1) {
         conv.push({
@@ -751,13 +764,74 @@ async function handleAgentChatStream(req, res, body, { resolveTarget, hasImageCo
           content: `Note: ${validCalls.length} tool call(s) succeeded above, but a trailing call (${brokenCalls.map(b => b.name).join(', ')}) was truncated mid-JSON. Dispatch any remaining task now with concise arguments, then summarize.`,
         });
       } else if (dispatchedCardThisTurn && turn < maxTurns - 1) {
-        // Cards are already running on the GPUs — wrap up concisely on the next turn without polling so Main GPU is freed immediately!
+        // Cards are already running on the GPUs — wrap up with a deterministic closing summary on the next turn
+        conv.push({
+          role: 'user',
+          content: 'All requested GPU worker cards are now live and running. Give a concise, deterministic final summary of what each GPU node is working on and conclude cleanly (no further tool calls).',
+        });
         finalizeAfterDispatch = true;
       }
 
       // Separate multi-turn thinking visually if the next turn thinks again
       if (turnThinking && turn < maxTurns - 1) {
         emitThink('\n\n');
+      }
+    }
+
+    // Deterministic closing guarantee: if we exited after tool execution without a final closing response, run 1 concise wrap-up turn (no tools)
+    if (needsClosingSummary && !closed) {
+      turnsUsed++;
+      sendEv('status', { phase: 'summarizing', turn: turnsUsed, node: target.id });
+      conv.push({
+        role: 'user',
+        content: dispatchedSummary.length > 0
+          ? 'Give a clear, deterministic closing summary listing the dispatched GPU cards and what happens next.'
+          : 'Give a clear, complete final response summarizing your findings/actions and concluding cleanly.',
+      });
+      const wrapRes = await fetch(`http://${target.host}:${target.port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: target.model,
+          messages: conv,
+          stream: true,
+          temperature: 0.25,
+          max_tokens: 1024,
+          chat_template_kwargs: { enable_thinking: false },
+        }),
+        signal: abortCtrl.signal,
+      });
+      if (wrapRes.ok && wrapRes.body) {
+        let wrapStarted = false;
+        const wrapSplitter = createThinkSplitter(() => {}, (delta) => {
+          if (!delta) return;
+          if (!wrapStarted && emittedAnyContent) sendEv('content', { delta: '\n\n' });
+          wrapStarted = true;
+          emittedAnyContent = true;
+          sendEv('content', { delta });
+        });
+        const wReader = wrapRes.body.getReader();
+        const wDec = new TextDecoder();
+        let wBuf = '';
+        while (!closed) {
+          const { done, value } = await wReader.read();
+          if (done) break;
+          wBuf += wDec.decode(value, { stream: true });
+          let nl;
+          while ((nl = wBuf.indexOf('\n')) !== -1) {
+            const line = wBuf.slice(0, nl).trim();
+            wBuf = wBuf.slice(nl + 1);
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (raw === '[DONE]') continue;
+            try {
+              const j = JSON.parse(raw);
+              const d = j.choices?.[0]?.delta;
+              if (d?.content) wrapSplitter.pushContent(d.content);
+            } catch {}
+          }
+        }
+        wrapSplitter.flush();
       }
     }
 

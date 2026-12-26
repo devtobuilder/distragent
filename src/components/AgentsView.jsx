@@ -1,8 +1,20 @@
-import React, { useState } from 'react';
-import { Cpu, Eye, Copy, Check, Activity, Zap, Radio } from 'lucide-react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { Cpu, Eye, Copy, Check, Activity, Zap, Radio, Brain } from 'lucide-react';
+
+const STREAM_CH_COLORS = {
+  MAIN: 'text-sky-300',
+  DELL: 'text-amber-300',
+  LAPTOP: 'text-fuchsia-300',
+  VISION: 'text-fuchsia-300',
+  VERIFY: 'text-emerald-300',
+  SYNDICATE: 'text-indigo-300',
+};
 
 export default function AgentsView({ agents, cards, onSelectCard }) {
   const [copied, setCopied] = useState(false);
+  const [streamFilter, setStreamFilter] = useState('ALL');
+  const [thoughtsOnly, setThoughtsOnly] = useState(false);
+  const streamEndRef = useRef(null);
 
   function copyUrl() {
     navigator.clipboard.writeText('http://127.0.0.1:18000/v1');
@@ -11,6 +23,25 @@ export default function AgentsView({ agents, cards, onSelectCard }) {
   }
 
   const running = cards.filter((c) => c.status === 'running');
+
+  const unifiedLogs = useMemo(() => {
+    const out = [];
+    const sourceCards = running.length > 0 ? running : cards.slice(0, 4);
+    for (const c of sourceCards) {
+      for (const l of (c.logs || []).slice(-120)) {
+        const ch = (l.ch || c.node || 'SYSTEM').toUpperCase();
+        const isThink = /^\s*\[think\]/i.test(l.text || '');
+        if (streamFilter !== 'ALL' && ch !== streamFilter) continue;
+        if (thoughtsOnly && !isThink) continue;
+        out.push({ ...l, ch, isThink, cardId: c.id, cardTitle: c.title });
+      }
+    }
+    return out.slice(-200);
+  }, [cards, running.length, streamFilter, thoughtsOnly]);
+
+  useEffect(() => {
+    streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [unifiedLogs.length]);
 
   return (
     <div className="h-full overflow-y-auto bg-[#212121] p-6">
@@ -107,6 +138,75 @@ export default function AgentsView({ agents, cards, onSelectCard }) {
               ))}
             </div>
           )}
+        </div>
+        {/* Unified Live 3-GPU Thought & Tool Stream (Hermes-style) */}
+        <div className="rounded-2xl bg-[#171717] border border-white/[0.07] overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-white/[0.06] flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <Brain className="w-4 h-4 text-amber-300" />
+              <h3 className="text-sm font-semibold text-white">Live 3-GPU Thought &amp; Tool Stream</h3>
+              {running.length > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10.5px] font-medium animate-pulse">
+                  LIVE ({running.length} active)
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {['ALL', 'MAIN', 'DELL', 'LAPTOP'].map((ch) => (
+                <button
+                  key={ch}
+                  onClick={() => setStreamFilter(ch)}
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition cursor-pointer ${
+                    streamFilter === ch ? 'bg-white text-[#171717]' : 'bg-[#242424] text-[#9b9b9b] hover:text-white'
+                  }`}
+                >
+                  {ch}
+                </button>
+              ))}
+              <button
+                onClick={() => setThoughtsOnly((v) => !v)}
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border transition cursor-pointer ${
+                  thoughtsOnly
+                    ? 'bg-amber-500/20 border-amber-500/35 text-amber-200'
+                    : 'bg-[#242424] border-white/[0.06] text-[#9b9b9b] hover:text-white'
+                }`}
+              >
+                Thoughts Only
+              </button>
+            </div>
+          </div>
+          <div className="p-4 bg-[#111111] font-mono text-[12px] leading-relaxed max-h-96 overflow-y-auto space-y-1">
+            {unifiedLogs.length === 0 ? (
+              <div className="text-xs text-[#676767] py-8 text-center">
+                No thoughts or tool events yet. Run any Kanban card or delegate from Chat to watch live reasoning across Main, Dell &amp; Laptop here.
+              </div>
+            ) : (
+              unifiedLogs.map((l, idx) => {
+                const isTool = /^\s*->\s/.test(l.text || '');
+                const isResult = /^\s*<=\s/.test(l.text || '');
+                const cls = l.isThink
+                  ? 'text-amber-200/90 italic'
+                  : isTool
+                  ? 'text-sky-300 font-medium'
+                  : isResult
+                  ? 'text-emerald-200/80'
+                  : 'text-[#d4d4d4]';
+                return (
+                  <div
+                    key={idx}
+                    onClick={() => onSelectCard(l.cardId)}
+                    className="flex gap-2 hover:bg-white/[0.03] rounded px-1 cursor-pointer"
+                    title={`Open card: ${l.cardTitle}`}
+                  >
+                    <span className="text-[#5a5a5a] shrink-0">{l.ts}</span>
+                    <span className={`font-semibold w-16 shrink-0 ${STREAM_CH_COLORS[l.ch] || 'text-zinc-400'}`}>[{l.ch}]</span>
+                    <span className={`${cls} whitespace-pre-wrap break-words`}>{l.text}</span>
+                  </div>
+                );
+              })
+            )}
+            <div ref={streamEndRef} />
+          </div>
         </div>
       </div>
     </div>

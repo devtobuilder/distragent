@@ -133,13 +133,17 @@ function summarizeToolArgs(name, args) {
   return s === '{}' ? '' : s.slice(0, 70);
 }
 
-function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard }) {
+function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
   const [open, setOpen] = useState(!!defaultOpen);
   useEffect(() => { if (defaultOpen) setOpen(true); }, [defaultOpen]);
 
   const running = tc.status === 'running';
   const failed = tc.status === 'done' && tc.ok === false;
   const summary = summarizeToolArgs(tc.name, tc.args);
+  const workerRunning = linkedCard?.status === 'running';
+  const workerDone = linkedCard?.status === 'done';
+  const workerFailed = linkedCard?.status === 'failed';
+  const lastLog = linkedCard?.logs?.length ? linkedCard.logs[linkedCard.logs.length - 1]?.text : '';
 
   return (
     <div className="mb-2 rounded-xl bg-[#171717] border border-white/[0.08] overflow-hidden">
@@ -149,9 +153,9 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard }) {
           onClick={() => setOpen((v) => !v)}
           className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
         >
-          {running ? (
-            <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
-          ) : failed ? (
+          {running || workerRunning ? (
+            <Loader2 className="w-3.5 h-3.5 text-amber-300 animate-spin shrink-0" />
+          ) : failed || workerFailed ? (
             <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
           ) : (
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
@@ -161,21 +165,45 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard }) {
           {summary && <span className="font-mono text-[11.5px] text-[#8e8e8e] truncate">{summary}</span>}
         </button>
         <div className="flex items-center gap-2 shrink-0">
+          {linkedCard && (
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+              workerRunning
+                ? 'bg-amber-500/15 text-amber-300 animate-pulse'
+                : workerDone
+                ? 'bg-emerald-500/15 text-emerald-300'
+                : workerFailed
+                ? 'bg-red-500/15 text-red-300'
+                : 'bg-white/[0.06] text-[#9b9b9b]'
+            }`}>
+              {workerRunning
+                ? `Running (${linkedCard.logs?.length || 0} logs)`
+                : workerDone
+                ? `Done${linkedCard.durationSec != null ? ` · ${linkedCard.durationSec}s` : ''}`
+                : workerFailed
+                ? `Failed (Exit ${linkedCard.exitCode ?? 1})`
+                : linkedCard.status}
+            </span>
+          )}
           {tc.cardId && onOpenKanbanCard && (
             <button
               type="button"
               onClick={() => onOpenKanbanCard(tc.cardId)}
               className="px-2 py-0.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10.5px] font-medium text-emerald-200 flex items-center gap-1 cursor-pointer"
             >
-              <KanbanSquare className="w-3 h-3" /> Watch Live
+              <KanbanSquare className="w-3 h-3" /> {workerRunning ? 'Watch Live' : 'View Card'}
             </button>
           )}
-          {tc.ms != null && <span className="text-[10.5px] font-mono text-[#7a7a7a]">{tc.ms}ms</span>}
+          {tc.ms != null && !linkedCard && <span className="text-[10.5px] font-mono text-[#7a7a7a]">{tc.ms}ms</span>}
           <button type="button" onClick={() => setOpen((v) => !v)} className="cursor-pointer">
             {open ? <ChevronDown className="w-3.5 h-3.5 text-[#8e8e8e]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#8e8e8e]" />}
           </button>
         </div>
       </div>
+      {workerRunning && lastLog && !open && (
+        <div className="px-3 pb-2 text-[11px] font-mono text-amber-200/80 truncate border-t border-white/[0.04] pt-1.5">
+          {lastLog}
+        </div>
+      )}
       {open && (
         <div className="px-3 pb-2.5 pt-2 border-t border-white/[0.06] space-y-2 text-[11.5px] font-mono">
           <div>
@@ -248,6 +276,7 @@ export default function ChatView({
   onOpenPersonalization,
   onUpdateChat,
   agents,
+  cards = [],
   onCreateKanbanAndRun,
   onOpenKanbanCard,
 }) {
@@ -258,7 +287,7 @@ export default function ChatView({
   const [pinnedFiles, setPinnedFiles] = useState([]); // [{ rel, content }]
   const [focusProject, setFocusProject] = useState(true);
   const [input, setInput] = useState('');
-  const [fastMode, setFastMode] = useState(true);
+  const [fastMode, setFastMode] = useState(false);
   const [toolsEnabled, setToolsEnabled] = useState(true);
   const [expandAllActivity, setExpandAllActivity] = useState(false);
   const [streaming, setStreaming] = useState(false);
@@ -1006,6 +1035,7 @@ export default function ChatView({
                               tc={tc}
                               defaultOpen={expandAllActivity}
                               onOpenKanbanCard={onOpenKanbanCard}
+                              linkedCard={tc.cardId ? cards.find((c) => c.id === tc.cardId) : null}
                             />
                           ))}
                         </div>

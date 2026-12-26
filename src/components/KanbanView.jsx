@@ -415,13 +415,25 @@ export default function KanbanView({
 
           {/* Live Sub-Agent Logs */}
           <div className="flex-1 overflow-y-auto p-4 bg-[#111111] font-mono text-[12px] leading-relaxed space-y-1">
-            {(selectedCard.logs || []).filter((l) => chFilter === 'ALL' || l.ch === chFilter).map((l, idx) => (
-              <div key={idx} className="flex gap-2">
-                <span className="text-[#5a5a5a] shrink-0">{l.ts}</span>
-                <span className={`font-semibold w-20 shrink-0 ${CH_COLORS[l.ch] || 'text-zinc-400'}`}>[{l.ch}]</span>
-                <span className="text-[#e0e0e0] whitespace-pre-wrap break-words">{l.text}</span>
-              </div>
-            ))}
+            {(selectedCard.logs || []).filter((l) => chFilter === 'ALL' || l.ch === chFilter).map((l, idx) => {
+              const isThink = /^\s*\[think\]/i.test(l.text || '');
+              const isTool = /^\s*->\s/.test(l.text || '');
+              const isResult = /^\s*<=\s/.test(l.text || '');
+              const textCls = isThink
+                ? 'text-amber-200/85 italic'
+                : isTool
+                ? 'text-sky-300 font-medium'
+                : isResult
+                ? 'text-emerald-200/80'
+                : 'text-[#e0e0e0]';
+              return (
+                <div key={idx} className="flex gap-2">
+                  <span className="text-[#5a5a5a] shrink-0">{l.ts}</span>
+                  <span className={`font-semibold w-20 shrink-0 ${CH_COLORS[l.ch] || 'text-zinc-400'}`}>[{l.ch}]</span>
+                  <span className={`${textCls} whitespace-pre-wrap break-words`}>{l.text}</span>
+                </div>
+              );
+            })}
             {(!selectedCard.logs || selectedCard.logs.length === 0) && (
               <div className="text-[#676767] text-center py-10">No execution logs yet. Click Run to dispatch this card.</div>
             )}

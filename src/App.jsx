@@ -259,6 +259,7 @@ export default function App() {
             onOpenPersonalization={() => setPersonaOpen(true)}
             onUpdateChat={handleUpdateChat}
             agents={agents}
+            cards={cards}
             onCreateKanbanAndRun={handleCreateKanbanAndRun}
             onOpenKanbanCard={(id) => { setSelectedCardId(id); setActiveView('kanban'); }}
           />

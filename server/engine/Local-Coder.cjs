@@ -340,10 +340,12 @@ async function streamCompletion(node, messages, opts, forceNoThink = false) {
     temperature: 0.2,
     max_tokens: opts.maxTokens,
     repeat_penalty: 1.05,
+    chat_template_kwargs: { enable_thinking: !(opts.noThink || forceNoThink) },
   };
-  if (opts.noThink || forceNoThink) {
-    body.chat_template_kwargs = { enable_thinking: false };
-  }
+
+  const turnAbort = new AbortController();
+  const MAX_THINK_CHARS = 2200;
+  let thinkCapped = false;
 
   const targetUrl = opts.useRouter
     ? 'http://127.0.0.1:18000/v1/chat/completions'
@@ -352,6 +354,7 @@ async function streamCompletion(node, messages, opts, forceNoThink = false) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: turnAbort.signal,
   });
   if (!res.ok) {
     const txt = await res.text();
@@ -364,58 +367,79 @@ async function streamCompletion(node, messages, opts, forceNoThink = false) {
   const toolMap = new Map();
   let inThink = false;
   let inText = false;
+  let thinkLineLen = 0;
   let tokCount = 0;
   const t0 = Date.now();
 
   const decoder = new TextDecoder();
   let buf = '';
-  for await (const chunk of res.body) {
-    buf += decoder.decode(chunk, { stream: true });
-    let nl;
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (payload === '[DONE]') continue;
-      let parsed;
-      try { parsed = JSON.parse(payload); } catch { continue; }
-      const choice = parsed.choices?.[0];
-      if (choice?.finish_reason) finishReason = choice.finish_reason;
-      const delta = choice?.delta;
-      if (!delta) continue;
+  try {
+    for await (const chunk of res.body) {
+      buf += decoder.decode(chunk, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') continue;
+        let parsed;
+        try { parsed = JSON.parse(payload); } catch { continue; }
+        const choice = parsed.choices?.[0];
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
+        const delta = choice?.delta;
+        if (!delta) continue;
 
-      if (delta.reasoning_content) {
-        reasoning += delta.reasoning_content;
-        tokCount++;
-        if (!opts.quiet) {
-          if (!inThink) { process.stdout.write(`${C.dim}[think] `); inThink = true; }
-          process.stdout.write(delta.reasoning_content);
-        }
-      }
-      if (delta.content) {
-        content += delta.content;
-        tokCount++;
-        if (inThink && !opts.quiet) { process.stdout.write(`${C.reset}\n`); inThink = false; }
-        if (!inText && !opts.quiet) { process.stdout.write(`${C.bold}`); inText = true; }
-        if (!opts.quiet) process.stdout.write(delta.content);
-      }
-      if (delta.tool_calls) {
-        if (inThink && !opts.quiet) { process.stdout.write(`${C.reset}\n`); inThink = false; }
-        if (inText && !opts.quiet) { process.stdout.write(`${C.reset}\n`); inText = false; }
-        for (const tc of delta.tool_calls) {
-          const idx = tc.index ?? 0;
-          if (!toolMap.has(idx)) {
-            toolMap.set(idx, { id: tc.id || `call_${idx}_${Date.now()}`, type: 'function', function: { name: '', arguments: '' } });
-          }
-          const entry = toolMap.get(idx);
-          if (tc.id) entry.id = tc.id;
-          if (tc.function?.name) entry.function.name += tc.function.name;
-          if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
+        if (delta.reasoning_content) {
+          reasoning += delta.reasoning_content;
           tokCount++;
+          if (!opts.quiet) {
+            if (!inThink) { process.stdout.write(`${C.dim}[think] `); inThink = true; thinkLineLen = 0; }
+            const cleanChunk = delta.reasoning_content.replace(/\r?\n/g, ' ');
+            process.stdout.write(cleanChunk);
+            thinkLineLen += cleanChunk.length;
+            // Flush live line breaks ~every 120 chars so UI log streams update in real time like Hermes
+            if (thinkLineLen >= 120 && /\s$/.test(cleanChunk)) {
+              process.stdout.write(`${C.reset}\n${C.dim}[think] `);
+              thinkLineLen = 0;
+            }
+          }
+          if (!opts.noThink && !forceNoThink && reasoning.length >= MAX_THINK_CHARS && !content && toolMap.size === 0) {
+            thinkCapped = true;
+            finishReason = 'length';
+            if (!opts.quiet) process.stdout.write(` [budget reached]${C.reset}\n`);
+            inThink = false;
+            turnAbort.abort();
+            break;
+          }
+        }
+        if (delta.content) {
+          content += delta.content;
+          tokCount++;
+          if (inThink && !opts.quiet) { process.stdout.write(`${C.reset}\n`); inThink = false; }
+          if (!inText && !opts.quiet) { process.stdout.write(`${C.bold}`); inText = true; }
+          if (!opts.quiet) process.stdout.write(delta.content);
+        }
+        if (delta.tool_calls) {
+          if (inThink && !opts.quiet) { process.stdout.write(`${C.reset}\n`); inThink = false; }
+          if (inText && !opts.quiet) { process.stdout.write(`${C.reset}\n`); inText = false; }
+          for (const tc of delta.tool_calls) {
+            const idx = tc.index ?? 0;
+            if (!toolMap.has(idx)) {
+              toolMap.set(idx, { id: tc.id || `call_${idx}_${Date.now()}`, type: 'function', function: { name: '', arguments: '' } });
+            }
+            const entry = toolMap.get(idx);
+            if (tc.id) entry.id = tc.id;
+            if (tc.function?.name) entry.function.name += tc.function.name;
+            if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
+            tokCount++;
+          }
         }
       }
+      if (thinkCapped) break;
     }
+  } catch (err) {
+    if (!thinkCapped) throw err;
   }
   if ((inThink || inText) && !opts.quiet) process.stdout.write(`${C.reset}\n`);
 

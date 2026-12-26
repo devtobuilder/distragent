@@ -211,20 +211,20 @@ function runCard(card) {
   } else if (card.mode === 'swarm') {
     scriptPath = path.join(engineDir, 'Workbench-CLI.cjs');
     spawnArgs = ['--cwd', targetCwd];
-    if (card.noThink !== false) spawnArgs.push('--no-think'); else spawnArgs.push('--think');
+    if (card.noThink === true) spawnArgs.push('--no-think'); else spawnArgs.push('--think');
     if (card.worktree === false) spawnArgs.push('--no-worktree');
     spawnArgs.push(`/swarm ${card.prompt}`);
   } else if (card.mode === 'browse') {
     scriptPath = path.join(engineDir, 'Local-Coder.cjs');
     spawnArgs = ['--node', card.node === 'auto' ? 'main' : (card.node || 'main'), '--cwd', targetCwd, '--browser', '--router'];
     if (card.headed) spawnArgs.push('--headed');
-    if (card.noThink !== false) spawnArgs.push('--no-think');
+    if (card.noThink === true) spawnArgs.push('--no-think');
     spawnArgs.push(`Use browser_open, browser_snapshot, browser_act, browser_screenshot, and vision_inspect as needed to complete this web task, then browser_close when done:\n${card.prompt}`);
   } else {
     try { createCheckpoint(targetCwd, 'distragent'); } catch {}
     scriptPath = path.join(engineDir, 'Local-Coder.cjs');
     spawnArgs = ['--node', card.node || 'auto', '--cwd', targetCwd, '--router'];
-    if (card.noThink !== false) spawnArgs.push('--no-think');
+    if (card.noThink === true) spawnArgs.push('--no-think');
     if (card.headed) spawnArgs.push('--headed');
     if (card.files && card.files.length > 0) {
       spawnArgs.push('--files', card.files.join(','));
@@ -258,7 +258,7 @@ function runCard(card) {
     card.durationSec = Number(((Date.now() - t0) / 1000).toFixed(1));
     if (card.status === 'running') {
       card.status = code === 0 ? 'done' : 'failed';
-      card.column = 'review';
+      card.column = code === 0 ? 'done' : 'review';
       card.failureReason = code === 0 ? null : summarizeCardOutcome(card, card.exitCode);
       card.summary = code === 0 ? summarizeCardOutcome(card, 0) : null;
     }
@@ -282,7 +282,7 @@ function createAndRunCard(b = {}) {
     nodes: mode === 'swarm' ? ['main', 'dell', 'laptop'] : [node],
     cwd: b.cwd && fs.existsSync(b.cwd) ? path.resolve(b.cwd) : config.defaultWorkspace,
     files: Array.isArray(b.files) ? b.files : [],
-    noThink: b.noThink !== false,
+    noThink: b.noThink === true,
     worktree: b.worktree !== false,
     headed: !!b.headed,
     status: 'idle',
@@ -558,32 +558,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/kanban') {
       const b = await readJsonBody(req);
-      const card = {
-        id: 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
-        title: (b.title || b.prompt || 'Untitled Task').slice(0, 90),
-        prompt: b.prompt || b.title || '',
-        column: b.runNow ? 'running' : (b.column || 'backlog'),
-        mode: b.mode || 'swarm',
-        node: b.node || 'auto',
-        nodes: (b.mode || 'swarm') === 'swarm' ? ['main', 'dell', 'laptop'] : [b.node || 'auto'],
-        cwd: b.cwd || config.defaultWorkspace,
-        files: Array.isArray(b.files) ? b.files : [],
-        noThink: b.noThink !== false,
-        worktree: b.worktree !== false,
-        headed: !!b.headed,
-        status: 'idle',
-        createdAt: new Date().toISOString(),
-        startedAt: null,
-        endedAt: null,
-        durationSec: null,
-        exitCode: null,
-        screenshots: [],
-        logs: [],
-      };
-      cards.unshift(card);
-      saveCards();
-      broadcast('card', card);
-      if (b.runNow) runCard(card);
+      const card = createAndRunCard(b);
       return sendJson(res, 200, { card });
     }
     if (req.method === 'PATCH' && pathname.startsWith('/api/kanban/')) {
