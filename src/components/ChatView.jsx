@@ -61,21 +61,17 @@ function WorkingStatusBar({ message, activeWorkers = [] }) {
     const nodeNames = [...new Set(activeWorkers.flatMap((c) => c.nodes || [c.node || 'GPU']))]
       .map((n) => String(n).toUpperCase())
       .join(', ');
-    label = `${activeWorkers.length} GPU worker${activeWorkers.length === 1 ? '' : 's'} running (${nodeNames})…`;
+    label = `${activeWorkers.length} GPU worker${activeWorkers.length === 1 ? '' : 's'} running (${nodeNames})`;
   } else {
-    label = describeActiveWork(message);
+    label = describeActiveWork(message).replace(/…$/, '');
   }
 
   return (
-    <div className="mt-2.5 inline-flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-[#171717] border border-white/[0.08] text-xs text-[#c4c4c4]">
-      <Loader2 className={`w-3.5 h-3.5 animate-spin shrink-0 ${activeWorkers.length > 0 && !message.inProgress ? 'text-amber-300' : 'text-sky-400'}`} />
-      <span className="font-medium text-[#e5e5e5]">Working</span>
-      <span className="text-[#6e6e6e]">·</span>
-      <span className="text-[#b4b4b4] truncate max-w-[360px]">{label}</span>
-      <span className="text-[#6e6e6e]">·</span>
-      <span className={`font-mono text-[11px] tabular-nums ${activeWorkers.length > 0 && !message.inProgress ? 'text-amber-300' : 'text-sky-300'}`}>
-        {formatElapsed(elapsed)}
-      </span>
+    <div className="mt-1.5 inline-flex items-center gap-1.5 text-[13px] text-[#8e8e8e] select-none">
+      <Loader2 className="w-3.5 h-3.5 animate-spin opacity-75 shrink-0" />
+      <span className="animate-pulse">Working · {label}</span>
+      <span className="opacity-60">·</span>
+      <span className="tabular-nums opacity-85">{formatElapsed(elapsed)}</span>
     </div>
   );
 }
@@ -133,93 +129,167 @@ function summarizeToolArgs(name, args) {
   return s === '{}' ? '' : s.slice(0, 70);
 }
 
+function formatActionLabel(tc, linkedCard) {
+  const a = tc.args || {};
+  const active = tc.status === 'running';
+  switch (tc.name) {
+    case 'read_file': {
+      const loc = a.path ? `${a.path}${a.startLine ? `:${a.startLine}${a.endLine ? `-${a.endLine}` : ''}` : ''}` : 'file';
+      return active ? `Reading ${loc}` : `Read ${loc}`;
+    }
+    case 'list_files':
+      return active ? `Listing ${a.dir || 'files'}` : `Listed ${a.dir || 'files'}`;
+    case 'search_text':
+      return active ? `Searching "${a.query || ''}"` : `Searched "${a.query || ''}"`;
+    case 'patch_file':
+      return active ? `Editing ${a.path || 'file'}` : `Edited ${a.path || 'file'}`;
+    case 'write_file':
+      return active ? `Writing ${a.path || 'file'}` : `Wrote ${a.path || 'file'}`;
+    case 'run_cmd': {
+      const cmd = String(a.command || 'command').slice(0, 56);
+      return active ? `Running ${cmd}` : `Ran ${cmd}`;
+    }
+    case 'vision_inspect':
+      return active ? `Inspecting ${a.imagePath || 'image'}` : `Inspected ${a.imagePath || 'image'}`;
+    case 'check_cluster_status':
+      return active ? 'Checking cluster status' : 'Checked cluster status';
+    case 'delegate_node': {
+      const node = String(a.node || 'node').toUpperCase();
+      const target = Array.isArray(a.files) && a.files.length ? a.files.join(', ') : (a.title || 'task');
+      if (linkedCard?.status === 'running') return `Running on ${node} · ${target}`;
+      if (linkedCard?.status === 'done') return `Delegated to ${node} · ${target}`;
+      if (linkedCard?.status === 'failed') return `${node} failed · ${target}`;
+      return active ? `Delegating to ${node} · ${target}` : `Delegated to ${node} · ${target}`;
+    }
+    case 'dispatch_swarm':
+      return linkedCard?.status === 'running'
+        ? `Running 3-GPU Swarm · ${a.title || 'task'}`
+        : `Dispatched 3-GPU Swarm · ${a.title || 'task'}`;
+    default: {
+      const s = summarizeToolArgs(tc.name, a);
+      return s ? `${tc.name} ${s}` : tc.name;
+    }
+  }
+}
+
 function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
   const [open, setOpen] = useState(!!defaultOpen);
-  useEffect(() => { if (defaultOpen) setOpen(true); }, [defaultOpen]);
+  useEffect(() => { setOpen(!!defaultOpen); }, [defaultOpen]);
 
   const running = tc.status === 'running';
   const failed = tc.status === 'done' && tc.ok === false;
-  const summary = summarizeToolArgs(tc.name, tc.args);
   const workerRunning = linkedCard?.status === 'running';
   const workerDone = linkedCard?.status === 'done';
   const workerFailed = linkedCard?.status === 'failed';
-  const lastLog = linkedCard?.logs?.length ? linkedCard.logs[linkedCard.logs.length - 1]?.text : '';
+  const label = formatActionLabel(tc, linkedCard);
+  const recentLogs = (linkedCard?.logs || []).slice(-8);
+
+  const metaSuffix = linkedCard
+    ? workerRunning
+      ? `${linkedCard.logs?.length || 0} logs`
+      : workerDone
+      ? `done${linkedCard.durationSec != null ? ` · ${linkedCard.durationSec}s` : ''}`
+      : workerFailed
+      ? `exit ${linkedCard.exitCode ?? 1}`
+      : linkedCard.status
+    : tc.ms != null
+    ? `${tc.ms}ms`
+    : '';
 
   return (
-    <div className="mb-2 rounded-xl bg-[#171717] border border-white/[0.08] overflow-hidden">
-      <div className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-white/[0.03] transition">
+    <div className="mt-1.5">
+      <div className="flex items-center gap-2 flex-wrap">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+          className={`inline-flex items-center gap-1.5 text-[13px] transition cursor-pointer select-none min-w-0 max-w-full ${
+            failed || workerFailed
+              ? 'text-red-400/85 hover:text-red-300'
+              : 'text-[#8e8e8e] hover:text-[#c4c4c4]'
+          }`}
         >
-          {running || workerRunning ? (
-            <Loader2 className="w-3.5 h-3.5 text-amber-300 animate-spin shrink-0" />
-          ) : failed || workerFailed ? (
-            <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+          {(running || workerRunning) && <Loader2 className="w-3 h-3 animate-spin opacity-80 shrink-0" />}
+          <span className={`truncate ${running || workerRunning ? 'animate-pulse' : ''}`}>
+            {label}
+            {metaSuffix ? ` · ${metaSuffix}` : ''}
+          </span>
+          {open ? (
+            <ChevronDown className="w-3.5 h-3.5 opacity-70 shrink-0" />
           ) : (
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <ChevronRight className="w-3.5 h-3.5 opacity-70 shrink-0" />
           )}
-          <Terminal className="w-3 h-3 text-[#8e8e8e] shrink-0" />
-          <span className="font-mono font-semibold text-[#ececec] shrink-0">{tc.name}</span>
-          {summary && <span className="font-mono text-[11.5px] text-[#8e8e8e] truncate">{summary}</span>}
         </button>
-        <div className="flex items-center gap-2 shrink-0">
-          {linkedCard && (
-            <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-              workerRunning
-                ? 'bg-amber-500/15 text-amber-300 animate-pulse'
-                : workerDone
-                ? 'bg-emerald-500/15 text-emerald-300'
-                : workerFailed
-                ? 'bg-red-500/15 text-red-300'
-                : 'bg-white/[0.06] text-[#9b9b9b]'
-            }`}>
-              {workerRunning
-                ? `Running (${linkedCard.logs?.length || 0} logs)`
-                : workerDone
-                ? `Done${linkedCard.durationSec != null ? ` · ${linkedCard.durationSec}s` : ''}`
-                : workerFailed
-                ? `Failed (Exit ${linkedCard.exitCode ?? 1})`
-                : linkedCard.status}
-            </span>
-          )}
-          {tc.cardId && onOpenKanbanCard && (
-            <button
-              type="button"
-              onClick={() => onOpenKanbanCard(tc.cardId)}
-              className="px-2 py-0.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10.5px] font-medium text-emerald-200 flex items-center gap-1 cursor-pointer"
-            >
-              <KanbanSquare className="w-3 h-3" /> {workerRunning ? 'Watch Live' : 'View Card'}
-            </button>
-          )}
-          {tc.ms != null && !linkedCard && <span className="text-[10.5px] font-mono text-[#7a7a7a]">{tc.ms}ms</span>}
-          <button type="button" onClick={() => setOpen((v) => !v)} className="cursor-pointer">
-            {open ? <ChevronDown className="w-3.5 h-3.5 text-[#8e8e8e]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#8e8e8e]" />}
+
+        {tc.cardId && onOpenKanbanCard && (
+          <button
+            type="button"
+            onClick={() => onOpenKanbanCard(tc.cardId)}
+            className="text-[11.5px] text-[#7a7a7a] hover:text-[#e5e5e5] underline underline-offset-2 transition cursor-pointer"
+          >
+            {workerRunning ? 'watch live' : 'open card'}
           </button>
-        </div>
+        )}
       </div>
-      {workerRunning && lastLog && !open && (
-        <div className="px-3 pb-2 text-[11px] font-mono text-amber-200/80 truncate border-t border-white/[0.04] pt-1.5">
-          {lastLog}
-        </div>
-      )}
+
+      {/* Distinct structured breakdown when expanded */}
       {open && (
-        <div className="px-3 pb-2.5 pt-2 border-t border-white/[0.06] space-y-2 text-[11.5px] font-mono">
-          <div>
-            <div className="text-[10px] uppercase tracking-wider text-[#7a7a7a] mb-1">Arguments</div>
-            <pre className="p-2 rounded-lg bg-[#111111] text-[#d4d4d4] overflow-x-auto max-h-40 whitespace-pre-wrap">
-              {JSON.stringify(tc.args || {}, null, 2)}
-            </pre>
+        <div className="mt-2 ml-0.5 pl-3.5 border-l-2 border-white/[0.12] space-y-2.5 text-[12px]">
+          <div className="flex items-center gap-2 text-[11px] font-mono text-[#7a7a7a] flex-wrap">
+            <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[#c4c4c4]">{tc.name}</span>
+            {linkedCard && (
+              <span className={`px-1.5 py-0.5 rounded uppercase font-semibold text-[10px] ${
+                workerRunning
+                  ? 'bg-amber-500/15 text-amber-300'
+                  : workerDone
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : workerFailed
+                  ? 'bg-red-500/15 text-red-300'
+                  : 'bg-white/[0.05] text-[#9b9b9b]'
+              }`}>
+                {linkedCard.node} · {linkedCard.status}
+              </span>
+            )}
+            {tc.ms != null && <span>{tc.ms}ms</span>}
           </div>
-          {tc.output != null && (
-            <div>
-              <div className="text-[10px] uppercase tracking-wider text-[#7a7a7a] mb-1">Output</div>
-              <pre className={`p-2 rounded-lg bg-[#111111] overflow-x-auto max-h-56 whitespace-pre-wrap ${failed ? 'text-red-300' : 'text-emerald-200/90'}`}>
-                {tc.output}
-              </pre>
+
+          {linkedCard && recentLogs.length > 0 && (
+            <div className="rounded-xl bg-[#161616] border border-white/[0.06] p-2.5 font-mono text-[11.5px] space-y-0.5 max-h-48 overflow-y-auto">
+              <div className="text-[10px] uppercase tracking-wider text-[#6e6e6e] mb-1">
+                Live Worker Stream ({linkedCard.logs.length} lines)
+              </div>
+              {recentLogs.map((l, idx) => (
+                <div
+                  key={idx}
+                  className={
+                    /^\s*\[think\]/i.test(l.text || '')
+                      ? 'text-amber-200/80 italic whitespace-pre-wrap break-words'
+                      : /^\s*->\s/.test(l.text || '')
+                      ? 'text-sky-300/90 whitespace-pre-wrap break-words'
+                      : 'text-[#b4b4b4] whitespace-pre-wrap break-words'
+                  }
+                >
+                  {l.text}
+                </div>
+              ))}
             </div>
           )}
+
+          <div className="rounded-xl bg-[#161616] border border-white/[0.06] p-2.5 font-mono text-[11.5px] space-y-2">
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-[#6e6e6e] mb-1">Parameters</div>
+              <pre className="text-[#c4c4c4] overflow-x-auto max-h-36 whitespace-pre-wrap">
+                {JSON.stringify(tc.args || {}, null, 2)}
+              </pre>
+            </div>
+            {tc.output != null && (
+              <div className="pt-2 border-t border-white/[0.05]">
+                <div className="text-[10px] uppercase tracking-wider text-[#6e6e6e] mb-1">Result</div>
+                <pre className={`overflow-x-auto max-h-52 whitespace-pre-wrap ${failed ? 'text-red-300' : 'text-emerald-200/85'}`}>
+                  {tc.output}
+                </pre>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>
