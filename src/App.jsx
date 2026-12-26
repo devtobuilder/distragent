@@ -72,7 +72,14 @@ export default function App() {
   const loadChats = useCallback(async () => {
     try {
       const d = await api.getChats();
-      const list = d.chats || [];
+      const list = (d.chats || []).map((c) => ({
+        ...c,
+        messages: (c.messages || []).map((m) =>
+          m.inProgress || m.isThinking || m.finalizing
+            ? { ...m, inProgress: false, isThinking: false, finalizing: false }
+            : m
+        ),
+      }));
       if (list.length === 0) {
         const fresh = makeEmptyChat();
         setChats([fresh]);
@@ -170,7 +177,10 @@ export default function App() {
       const slim = {
         ...updated,
         updatedAt: new Date().toISOString(),
-        messages: updated.messages.map((m) => (m.image?.startsWith('data:') ? { ...m, image: null } : m)),
+        messages: updated.messages.map((m) => {
+          const { inProgress, isThinking, finalizing, liveStatus, ...rest } = m;
+          return rest.image?.startsWith('data:') ? { ...rest, image: null } : rest;
+        }),
       };
       api.saveChat(slim).catch(() => {});
     }

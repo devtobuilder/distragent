@@ -373,6 +373,7 @@ export default function ChatView({
   const [speakingMsgId, setSpeakingMsgId] = useState(null);
   const [voiceErr, setVoiceErr] = useState('');
   const abortRef = useRef(null);
+  const finalizeAbortRef = useRef(null);
   const bottomRef = useRef(null);
   const fileRef = useRef(null);
   const dictRecRef = useRef(null);
@@ -429,6 +430,8 @@ export default function ChatView({
     messages.flatMap((m) => (m.toolCalls || []).map((tc) => tc.cardId).filter(Boolean))
   );
   const chatActiveWorkers = cards.filter((c) => c.status === 'running' && chatLinkedCardIds.has(c.id));
+  const hasAnyInProgressMsg = messages.some((m) => m.inProgress || m.finalizing);
+  const isChatBusy = streaming || hasAnyInProgressMsg || chatActiveWorkers.length > 0;
 
   // Automatically generate a deterministic final summary in Chat the moment ALL delegated GPU workers for a message finish
   useEffect(() => {
@@ -475,11 +478,14 @@ export default function ChatView({
 
         updateMsg({ workersFinalized: true, finalizing: true }, false);
         let finalReport = '';
+        const finCtrl = new AbortController();
+        finalizeAbortRef.current = finCtrl;
         try {
           const res = await fetch('/api/chat/finalize-workers', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
+            signal: finCtrl.signal,
             body: JSON.stringify({
               chatId: curChat.id,
               messageId: m.id,
@@ -519,11 +525,17 @@ export default function ChatView({
             speakMessage(m.id, finalReport.trim());
           }
         } catch (err) {
-          updateMsg({
-            finalReport: `**Final Summary:** All ${linked.length} GPU worker(s) finished (${linked.filter(c => c.status === 'done').length} succeeded, ${linked.filter(c => c.status === 'failed').length} failed).`,
-            finalizing: false,
-            workersFinalized: true,
-          }, true);
+          if (err.name === 'AbortError') {
+            updateMsg({ finalizing: false, workersFinalized: true }, true);
+          } else {
+            updateMsg({
+              finalReport: `**Final Summary:** All ${linked.length} GPU worker(s) finished (${linked.filter(c => c.status === 'done').length} succeeded, ${linked.filter(c => c.status === 'failed').length} failed).`,
+              finalizing: false,
+              workersFinalized: true,
+            }, true);
+          }
+        } finally {
+          if (finalizeAbortRef.current === finCtrl) finalizeAbortRef.current = null;
         }
       })();
       break;
@@ -538,11 +550,47 @@ export default function ChatView({
   }
 
   async function stopAllActive(workerList = chatActiveWorkers) {
+    // 1. Abort active chat stream and any active post-worker finalizer stream
     abortRef.current?.abort();
+    finalizeAbortRef.current?.abort();
     streamingRef.current = false;
     setStreaming(false);
-    if (workerList.length > 0) {
-      await Promise.all(workerList.map((c) => api.cancelCard(c.id).catch(() => {})));
+
+    // 2. Stop any local TTS audio playback
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current = null;
+      setSpeakingMsgId(null);
+    }
+
+    // 3. Immediately clear any inProgress/finalizing/running tool UI state in this chat
+    const cur = chatRef.current;
+    if (cur?.messages?.length) {
+      const cleaned = cur.messages.map((m) => {
+        if (!m.inProgress && !m.finalizing && !m.isThinking && !(m.toolCalls || []).some((t) => t.status === 'running')) {
+          return m;
+        }
+        return {
+          ...m,
+          inProgress: false,
+          isThinking: false,
+          finalizing: false,
+          liveStatus: '',
+          workersFinalized: true,
+          toolCalls: (m.toolCalls || []).map((t) =>
+            t.status === 'running' ? { ...t, status: 'done', ok: false, output: t.output || 'Stopped by user' } : t
+          ),
+        };
+      });
+      const nextChat = { ...cur, messages: cleaned };
+      chatRef.current = nextChat;
+      onUpdateChat(nextChat, true);
+    }
+
+    // 4. Cancel all running GPU worker cards spawned by this chat
+    const toCancel = workerList.length > 0 ? workerList : chatActiveWorkers;
+    if (toCancel.length > 0) {
+      await Promise.all(toCancel.map((c) => api.cancelCard(c.id).catch(() => {})));
       if (onRefreshCards) await onRefreshCards();
     }
   }
@@ -1011,11 +1059,11 @@ export default function ChatView({
               {transcribing ? <Loader2 className="w-4 h-4 animate-spin" /> : (dictating ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />)}
             </button>
 
-            {(streaming || chatActiveWorkers.length > 0) ? (
+            {isChatBusy ? (
               <button
                 onClick={stopStream}
                 className="w-8 h-8 rounded-full bg-white text-[#171717] flex items-center justify-center hover:bg-neutral-200 transition cursor-pointer"
-                title={chatActiveWorkers.length > 0 ? `Stop chat & ${chatActiveWorkers.length} running GPU worker(s)` : 'Stop generating'}
+                title={chatActiveWorkers.length > 0 ? `Stop chat & ${chatActiveWorkers.length} running GPU worker(s)` : 'Stop all active actions for this chat'}
               >
                 <Square className="w-3.5 h-3.5 fill-current" />
               </button>
