@@ -1,0 +1,26 @@
+{
+  "name": "distragent",
+  "version": "1.0.0",
+  "description": "100% local multi-GPU distributed AI agent workspace — Open WebUI-inspired chat, Kanban sub-agent board, Playwright browser automation, local VLM vision QA, and remote HTTPS tunnel access.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node server/index.cjs",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^9.0.3",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.9",
+    "vite": "^6.1.1"
+  }
+}

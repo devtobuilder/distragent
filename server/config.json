@@ -1,0 +1,46 @@
+{
+  "port": 18000,
+  "defaultWorkspace": "C:\\Users\\pickl\\racing-game",
+  "allowLocalhostBypass": true,
+  "nodes": [
+    {
+      "id": "main",
+      "name": "Main Coder",
+      "hostLabel": "HP Omen 30L",
+      "gpu": "RTX 3080 10GB",
+      "host": "127.0.0.1",
+      "port": 18080,
+      "model": "workbench-code",
+      "aliases": ["workbench-code", "main", "code", "coder", "architect"],
+      "capabilities": ["code", "architecture", "multi-file", "tools"],
+      "vision": false,
+      "priority": 1
+    },
+    {
+      "id": "dell",
+      "name": "Dell Reviewer",
+      "hostLabel": "OptiPlex 790",
+      "gpu": "RTX 2070 8GB (Ethernet)",
+      "host": "127.0.0.1",
+      "port": 18081,
+      "model": "workbench-review",
+      "aliases": ["workbench-review", "dell", "review", "reviewer", "fixer"],
+      "capabilities": ["review", "surgical-edit", "bugfix", "tools"],
+      "vision": false,
+      "priority": 2
+    },
+    {
+      "id": "laptop",
+      "name": "Laptop Vision",
+      "hostLabel": "Razer Blade 15",
+      "gpu": "RTX 2070 Max-Q 8GB (5GHz)",
+      "host": "127.0.0.1",
+      "port": 18082,
+      "model": "workbench-research",
+      "aliases": ["workbench-vision", "workbench-research", "laptop", "vision", "research", "vlm"],
+      "capabilities": ["vision", "computer-vision", "ui-qa", "research", "modules", "tools"],
+      "vision": true,
+      "priority": 3
+    }
+  ]
+}

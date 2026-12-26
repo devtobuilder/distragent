@@ -1,0 +1,655 @@
+// server/index.cjs — Distragent Unified Server (:18000)
+// Serves:
+//   - Built React SPA (dist/) with Open WebUI-inspired design + Kanban + Sub-Agents + Vision + Browser
+//   - Secure local + remote HTTPS authentication (server/auth.cjs)
+//   - OpenAI-compatible 3-GPU Router (/v1/chat/completions, /v1/models) & A2A Agent Cards (/.well-known/agent.json)
+//   - Full Kanban board CRUD + live sub-agent runner + SSE event stream (/api/kanban, /api/chats, /api/events)
+//   - Repo Map, Snapshots (/undo), Screenshots Gallery, and 1-click Vision QA
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const auth = require('./auth.cjs');
+const { buildRepoMap, createCheckpoint, listCheckpoints, undoCheckpoint } = require('./engine/Repo-Map.cjs');
+const { visionInspect } = require('./engine/Vision-Tool.cjs');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+const DATA_DIR = path.join(ROOT_DIR, 'data');
+const SHOTS_DIR = path.join(DATA_DIR, 'screenshots');
+const LEGACY_WORK = path.resolve('C:\\Users\\pickl\\Documents\\Codex\\2026-12-25\\so-here-s-what-i-ve-2\\work');
+const CONFIG_FILE = path.join(__dirname, 'config.json');
+const CARDS_FILE = path.join(DATA_DIR, 'kanban.json');
+const CHATS_FILE = path.join(DATA_DIR, 'chats.json');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(SHOTS_DIR, { recursive: true });
+
+const config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+const PORT = Number(process.env.DISTRAGENT_PORT || process.argv[2] || config.port || 18000);
+const HOST = process.env.DISTRAGENT_HOST || '127.0.0.1';
+const NODES = Object.fromEntries(config.nodes.map(n => [n.id, n]));
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.json': 'application/json; charset=utf-8',
+  '.ico': 'image/x-icon',
+};
+
+// ---- Persistent Kanban Cards & Chat History ----
+let cards = [];
+let chats = [];
+const activeProcs = new Map(); // cardId -> ChildProcess
+const sseClients = new Set();
+
+function loadJson(file, fallback) {
+  try { return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback; }
+  catch { return fallback; }
+}
+function saveCards() {
+  try {
+    const trimmed = cards.slice(0, 80).map(c => ({ ...c, logs: (c.logs || []).slice(-500) }));
+    fs.writeFileSync(CARDS_FILE, JSON.stringify(trimmed, null, 2), 'utf8');
+  } catch {}
+}
+function saveChats() {
+  try { fs.writeFileSync(CHATS_FILE, JSON.stringify(chats.slice(0, 50), null, 2), 'utf8'); }
+  catch {}
+}
+
+cards = loadJson(CARDS_FILE, [
+  {
+    id: 'card_welcome',
+    title: 'Verify 3-GPU racing-game test suite',
+    prompt: 'Run the 16-check Playwright verification suite on C:\\Users\\pickl\\racing-game and report status.',
+    column: 'backlog', // backlog | running | review | done
+    mode: 'test',      // swarm | coder | browse | test
+    node: 'main',
+    nodes: ['main'],
+    cwd: config.defaultWorkspace,
+    files: [],
+    noThink: true,
+    worktree: true,
+    headed: false,
+    status: 'idle',
+    createdAt: new Date().toISOString(),
+    startedAt: null,
+    endedAt: null,
+    durationSec: null,
+    exitCode: null,
+    screenshots: [],
+    logs: [],
+  },
+]);
+for (const c of cards) {
+  if (c.status === 'running') { c.status = 'interrupted'; c.column = 'review'; }
+}
+saveCards();
+chats = loadJson(CHATS_FILE, []);
+
+function broadcast(event, data) {
+  const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of sseClients) {
+    try { res.write(frame); } catch { sseClients.delete(res); }
+  }
+}
+
+function stripAnsi(s) { return String(s || '').replace(/\x1b\[[0-9;]*m/g, ''); }
+
+function classifyChannel(line, fallback) {
+  const m = line.match(/^\[(MAIN|DELL|LAPTOP|SWARM|SYNDICATE|VERIFY|VISION|AUTO-HEAL)\]/i);
+  if (m) return m[1].toUpperCase();
+  if (/^--- Turn \d+.*\[MAIN/i.test(line)) return 'MAIN';
+  if (/^--- Turn \d+.*\[DELL/i.test(line)) return 'DELL';
+  if (/^--- Turn \d+.*\[LAPTOP/i.test(line)) return 'LAPTOP';
+  return (fallback || 'SYSTEM').toUpperCase();
+}
+
+function appendCardLog(card, rawLine, fallback) {
+  const clean = stripAnsi(rawLine).replace(/\r/g, '');
+  if (!clean.trim()) return;
+  const entry = { ts: new Date().toLocaleTimeString(), ch: classifyChannel(clean, fallback), text: clean };
+  card.logs.push(entry);
+  if (card.logs.length > 600) card.logs.shift();
+  const pngMatch = clean.match(/([A-Za-z]:[\\/][^\s"'`<>]+\.png)/i);
+  if (pngMatch && fs.existsSync(pngMatch[1]) && !card.screenshots.includes(pngMatch[1])) {
+    card.screenshots.push(pngMatch[1]);
+  }
+  broadcast('log', { cardId: card.id, entry, screenshots: card.screenshots });
+}
+
+function runCard(card) {
+  if (activeProcs.has(card.id)) return card;
+  const targetCwd = card.cwd && fs.existsSync(card.cwd) ? path.resolve(card.cwd) : config.defaultWorkspace;
+  card.cwd = targetCwd;
+  card.column = 'running';
+  card.status = 'running';
+  card.startedAt = new Date().toISOString();
+  card.endedAt = null;
+  card.durationSec = null;
+  card.exitCode = null;
+  card.logs = [];
+  card.nodes = card.mode === 'swarm' ? ['main', 'dell', 'laptop'] : [card.node || 'auto'];
+  saveCards();
+  broadcast('card', card);
+
+  const t0 = Date.now();
+  const engineDir = path.join(__dirname, 'engine');
+  let scriptPath = path.join(engineDir, 'Local-Coder.cjs');
+  let spawnArgs = [];
+
+  if (card.mode === 'test') {
+    const legacyTest = 'C:\\Users\\pickl\\Documents\\Codex\\2026-12-25\\so-here-s-what-i-ve-2\\outputs\\Test-RacingGame.cjs';
+    scriptPath = fs.existsSync(legacyTest) ? legacyTest : path.join(targetCwd, 'Test-RacingGame-Playwright.cjs');
+    spawnArgs = ['--root', targetCwd];
+  } else if (card.mode === 'swarm') {
+    scriptPath = path.join(engineDir, 'Workbench-CLI.cjs');
+    spawnArgs = ['--cwd', targetCwd];
+    if (card.noThink !== false) spawnArgs.push('--no-think'); else spawnArgs.push('--think');
+    if (card.worktree === false) spawnArgs.push('--no-worktree');
+    spawnArgs.push(`/swarm ${card.prompt}`);
+  } else if (card.mode === 'browse') {
+    scriptPath = path.join(engineDir, 'Local-Coder.cjs');
+    spawnArgs = ['--node', card.node === 'auto' ? 'main' : (card.node || 'main'), '--cwd', targetCwd, '--browser', '--router'];
+    if (card.headed) spawnArgs.push('--headed');
+    if (card.noThink !== false) spawnArgs.push('--no-think');
+    spawnArgs.push(`Use browser_open, browser_snapshot, browser_act, browser_screenshot, and vision_inspect as needed to complete this web task, then browser_close when done:\n${card.prompt}`);
+  } else {
+    try { createCheckpoint(targetCwd, 'distragent'); } catch {}
+    scriptPath = path.join(engineDir, 'Local-Coder.cjs');
+    spawnArgs = ['--node', card.node || 'auto', '--cwd', targetCwd, '--router'];
+    if (card.noThink !== false) spawnArgs.push('--no-think');
+    if (card.headed) spawnArgs.push('--headed');
+    if (card.files && card.files.length > 0) spawnArgs.push('--files', card.files.join(','));
+    spawnArgs.push(card.prompt);
+  }
+
+  const child = spawn(process.execPath, [scriptPath, ...spawnArgs], {
+    cwd: targetCwd,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  activeProcs.set(card.id, child);
+
+  let outBuf = '';
+  const handleData = (chunk) => {
+    outBuf += chunk.toString('utf8');
+    const lines = outBuf.split('\n');
+    outBuf = lines.pop() || '';
+    for (const ln of lines) appendCardLog(card, ln, card.mode === 'swarm' ? 'SYNDICATE' : (card.node || 'MAIN'));
+  };
+  child.stdout.on('data', handleData);
+  child.stderr.on('data', handleData);
+  child.on('close', (code) => {
+    if (outBuf.trim()) appendCardLog(card, outBuf, card.mode === 'swarm' ? 'SYNDICATE' : (card.node || 'MAIN'));
+    activeProcs.delete(card.id);
+    card.exitCode = code ?? 1;
+    card.endedAt = new Date().toISOString();
+    card.durationSec = Number(((Date.now() - t0) / 1000).toFixed(1));
+    if (card.status === 'running') {
+      card.status = code === 0 ? 'done' : 'failed';
+      card.column = code === 0 ? 'review' : 'review';
+    }
+    saveCards();
+    broadcast('card', card);
+  });
+
+  return card;
+}
+
+// ---- GPU Probing & OpenAI Routing ----
+async function probeNode(node) {
+  const t0 = Date.now();
+  const base = `http://${node.host}:${node.port}`;
+  try {
+    const h = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1200) });
+    if (!h.ok) return { ...node, online: false, busy: false, pingMs: null, slots: null };
+    let busy = false;
+    let slotInfo = null;
+    try {
+      const s = await fetch(`${base}/slots`, { signal: AbortSignal.timeout(1200) });
+      if (s.ok) {
+        const slots = await s.json();
+        const s0 = Array.isArray(slots) ? slots[0] : slots;
+        busy = !!s0?.is_processing;
+        slotInfo = {
+          is_processing: busy,
+          n_ctx: s0?.n_ctx || null,
+          n_decoded: s0?.next_token?.[0]?.n_decoded ?? s0?.n_decoded ?? 0,
+        };
+      }
+    } catch {}
+    let supportsVision = node.vision;
+    try {
+      const p = await fetch(`${base}/props`, { signal: AbortSignal.timeout(1000) });
+      if (p.ok) {
+        const props = await p.json();
+        if (props?.modalities && typeof props.modalities.vision === 'boolean') supportsVision = props.modalities.vision;
+      }
+    } catch {}
+    return { ...node, online: true, busy, vision: supportsVision, pingMs: Date.now() - t0, slots: slotInfo };
+  } catch {
+    return { ...node, online: false, busy: false, pingMs: null, slots: null };
+  }
+}
+
+function hasImageContent(body) {
+  if (!body || !Array.isArray(body.messages)) return false;
+  for (const m of body.messages) {
+    if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (part && (part.type === 'image_url' || part.type === 'input_image' || part.image_url)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function resolveTarget(requestedModel, isVision) {
+  const probes = await Promise.all(Object.values(NODES).map(probeNode));
+  const byId = Object.fromEntries(probes.map(p => [p.id, p]));
+  if (isVision) {
+    const vNodes = probes.filter(p => p.online && p.vision);
+    if (vNodes.length > 0) return vNodes.find(p => !p.busy) || vNodes[0];
+    if (byId.laptop?.online) return byId.laptop;
+    throw new Error('No vision-capable local GPU node is online.');
+  }
+  const req = String(requestedModel || 'auto').toLowerCase().trim();
+  if (req && req !== 'auto' && req !== 'workbench-auto') {
+    const exact = probes.find(p => (p.aliases || []).includes(req) || p.id === req || p.model === req);
+    if (exact && exact.online) return exact;
+    const fb = probes.filter(p => p.online).sort((a, b) => (a.busy - b.busy) || (a.priority - b.priority))[0];
+    if (fb) return fb;
+    throw new Error(`Requested model "${requestedModel}" is offline.`);
+  }
+  const online = probes.filter(p => p.online).sort((a, b) => (a.busy - b.busy) || (a.priority - b.priority));
+  if (!online.length) throw new Error('All local GPU nodes are offline.');
+  return online[0];
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 32 * 1024 * 1024) { reject(new Error('Body too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+      catch (e) { reject(new Error('Invalid JSON: ' + e.message)); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(data));
+}
+
+function listScreenshots() {
+  const dirs = [SHOTS_DIR, path.join(LEGACY_WORK, 'screenshots'), LEGACY_WORK];
+  const seen = new Set();
+  const found = [];
+  for (const d of dirs) {
+    if (!fs.existsSync(d)) continue;
+    for (const f of fs.readdirSync(d)) {
+      if (!/\.(png|jpg|jpeg|webp)$/i.test(f)) continue;
+      const full = path.join(d, f);
+      if (seen.has(full.toLowerCase())) continue;
+      seen.add(full.toLowerCase());
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile()) found.push({ name: f, path: full, size: st.size, mtime: st.mtimeMs });
+      } catch {}
+    }
+  }
+  return found.sort((a, b) => b.mtime - a.mtime).slice(0, 30);
+}
+
+function isAuthorized(req) {
+  const remote = auth.isRemoteRequest(req);
+  if (!remote && config.allowLocalhostBypass !== false) return true;
+  if (auth.verifySessionCookie(req)) return true;
+  return false;
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    });
+    res.end();
+    return;
+  }
+
+  const parsedUrl = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+  const pathname = parsedUrl.pathname;
+
+  try {
+    // ---- Auth Endpoints (Always Accessible) ----
+    if (req.method === 'GET' && pathname === '/api/auth/status') {
+      const store = auth.loadAuthStore();
+      const remote = auth.isRemoteRequest(req);
+      const session = auth.verifySessionCookie(req);
+      return sendJson(res, 200, {
+        initialized: !!store.initialized,
+        remote,
+        authenticated: !!session || (!remote && config.allowLocalhostBypass !== false),
+        username: session?.u || (store.initialized ? store.username : 'admin'),
+        defaultWorkspace: config.defaultWorkspace,
+      });
+    }
+    if (req.method === 'POST' && pathname === '/api/auth/setup') {
+      const store = auth.loadAuthStore();
+      if (store.initialized && !isAuthorized(req)) {
+        return sendJson(res, 403, { error: 'Already configured. Sign in to change password.' });
+      }
+      const { username, password } = await readJsonBody(req);
+      const saved = auth.setCredentials(username, password);
+      const token = auth.signSession(saved.username);
+      const isHttps = req.headers['x-forwarded-proto'] === 'https';
+      return sendJson(res, 200, { ok: true, username: saved.username }, { 'Set-Cookie': auth.makeCookieHeader(token, isHttps) });
+    }
+    if (req.method === 'POST' && pathname === '/api/auth/login') {
+      const { username, password } = await readJsonBody(req);
+      const ip = String(req.headers['cf-connecting-ip'] || req.socket?.remoteAddress || 'local');
+      const ok = auth.verifyCredentials(username, password, ip);
+      if (!ok) return sendJson(res, 401, { error: 'Invalid username or password.' });
+      const token = auth.signSession(username || 'admin');
+      const isHttps = req.headers['x-forwarded-proto'] === 'https';
+      return sendJson(res, 200, { ok: true, username }, { 'Set-Cookie': auth.makeCookieHeader(token, isHttps) });
+    }
+    if (req.method === 'POST' && pathname === '/api/auth/logout') {
+      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': auth.makeCookieHeader('', false, true) });
+    }
+
+    // ---- Health Endpoint (safe summary) ----
+    if (req.method === 'GET' && pathname === '/health') {
+      const probes = await Promise.all(Object.values(NODES).map(probeNode));
+      const onlineCount = probes.filter(p => p.online).length;
+      return sendJson(res, onlineCount > 0 ? 200 : 503, {
+        status: onlineCount > 0 ? 'ok' : 'offline',
+        app: 'Distragent',
+        port: PORT,
+        onlineNodes: onlineCount,
+        totalNodes: probes.length,
+        activeTasks: activeProcs.size,
+      });
+    }
+
+    // ---- Gate all /api/*, /v1/*, /agents behind Auth when accessed remotely ----
+    const isApi = pathname.startsWith('/api/') || pathname.startsWith('/v1/') || pathname === '/agents' || pathname === '/.well-known/agent.json';
+    if (isApi && !isAuthorized(req)) {
+      return sendJson(res, 401, { error: 'Authentication required for remote access.' });
+    }
+
+    // ---- SSE Live Stream ----
+    if (req.method === 'GET' && pathname === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+      });
+      res.write(`event: hello\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+
+    // ---- Kanban Board CRUD + Run/Cancel ----
+    if (req.method === 'GET' && pathname === '/api/kanban') {
+      return sendJson(res, 200, { cards });
+    }
+    if (req.method === 'POST' && pathname === '/api/kanban') {
+      const b = await readJsonBody(req);
+      const card = {
+        id: 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
+        title: (b.title || b.prompt || 'Untitled Task').slice(0, 90),
+        prompt: b.prompt || b.title || '',
+        column: b.runNow ? 'running' : (b.column || 'backlog'),
+        mode: b.mode || 'swarm',
+        node: b.node || 'auto',
+        nodes: (b.mode || 'swarm') === 'swarm' ? ['main', 'dell', 'laptop'] : [b.node || 'auto'],
+        cwd: b.cwd || config.defaultWorkspace,
+        files: Array.isArray(b.files) ? b.files : [],
+        noThink: b.noThink !== false,
+        worktree: b.worktree !== false,
+        headed: !!b.headed,
+        status: 'idle',
+        createdAt: new Date().toISOString(),
+        startedAt: null,
+        endedAt: null,
+        durationSec: null,
+        exitCode: null,
+        screenshots: [],
+        logs: [],
+      };
+      cards.unshift(card);
+      saveCards();
+      broadcast('card', card);
+      if (b.runNow) runCard(card);
+      return sendJson(res, 200, { card });
+    }
+    if (req.method === 'PATCH' && pathname.startsWith('/api/kanban/')) {
+      const id = pathname.split('/')[3];
+      const card = cards.find(c => c.id === id);
+      if (!card) return sendJson(res, 404, { error: 'Card not found' });
+      const b = await readJsonBody(req);
+      for (const k of ['title', 'prompt', 'column', 'mode', 'node', 'cwd', 'files', 'noThink', 'worktree', 'headed']) {
+        if (b[k] !== undefined) card[k] = b[k];
+      }
+      if (b.column === 'done' && card.status !== 'running') card.status = 'done';
+      saveCards();
+      broadcast('card', card);
+      return sendJson(res, 200, { card });
+    }
+    if (req.method === 'POST' && pathname.startsWith('/api/kanban/') && pathname.endsWith('/run')) {
+      const id = pathname.split('/')[3];
+      const card = cards.find(c => c.id === id);
+      if (!card) return sendJson(res, 404, { error: 'Card not found' });
+      runCard(card);
+      return sendJson(res, 200, { card });
+    }
+    if (req.method === 'POST' && pathname.startsWith('/api/kanban/') && pathname.endsWith('/cancel')) {
+      const id = pathname.split('/')[3];
+      const proc = activeProcs.get(id);
+      const card = cards.find(c => c.id === id);
+      if (proc) { try { proc.kill('SIGKILL'); } catch {} activeProcs.delete(id); }
+      if (card) {
+        card.status = 'cancelled';
+        card.column = 'review';
+        card.endedAt = new Date().toISOString();
+        saveCards();
+        broadcast('card', card);
+      }
+      return sendJson(res, 200, { ok: true, card });
+    }
+    if (req.method === 'DELETE' && pathname.startsWith('/api/kanban/')) {
+      const id = pathname.split('/')[3];
+      const proc = activeProcs.get(id);
+      if (proc) { try { proc.kill('SIGKILL'); } catch {} activeProcs.delete(id); }
+      cards = cards.filter(c => c.id !== id);
+      saveCards();
+      broadcast('card_deleted', { id });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- Chat Threads Persistence ----
+    if (req.method === 'GET' && pathname === '/api/chats') {
+      return sendJson(res, 200, { chats });
+    }
+    if (req.method === 'POST' && pathname === '/api/chats') {
+      const chat = await readJsonBody(req);
+      const idx = chats.findIndex(c => c.id === chat.id);
+      if (idx >= 0) chats[idx] = chat; else chats.unshift(chat);
+      saveChats();
+      return sendJson(res, 200, { ok: true, chat });
+    }
+    if (req.method === 'DELETE' && pathname.startsWith('/api/chats/')) {
+      const id = pathname.split('/')[3];
+      chats = chats.filter(c => c.id !== id);
+      saveChats();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- Repo Map, Snapshots, Screenshots, Vision ----
+    if (req.method === 'GET' && pathname === '/api/repo-map') {
+      const cwd = parsedUrl.searchParams.get('cwd') || config.defaultWorkspace;
+      if (!fs.existsSync(cwd)) return sendJson(res, 404, { error: 'Directory not found: ' + cwd });
+      const text = buildRepoMap(cwd, 4500);
+      const files = text.split('\n').slice(1).map(ln => {
+        const m = ln.match(/^- ([^\s]+) \(([^)]+)\)(?: -> exports: (.+))?$/);
+        return m ? { rel: m[1], size: m[2], exports: m[3] || '' } : { rel: ln, size: '', exports: '' };
+      });
+      return sendJson(res, 200, { cwd, files });
+    }
+    if (req.method === 'GET' && pathname === '/api/snapshots') {
+      const cwd = parsedUrl.searchParams.get('cwd') || config.defaultWorkspace;
+      return sendJson(res, 200, { cwd, snapshots: listCheckpoints(cwd) });
+    }
+    if (req.method === 'POST' && pathname === '/api/snapshots/undo') {
+      const b = await readJsonBody(req);
+      const result = undoCheckpoint(b.cwd || config.defaultWorkspace, b.id || null);
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+    if (req.method === 'GET' && pathname === '/api/screenshots') {
+      return sendJson(res, 200, { screenshots: listScreenshots() });
+    }
+    if (req.method === 'GET' && pathname === '/api/image') {
+      const fp = parsedUrl.searchParams.get('path') || '';
+      const resolved = path.resolve(fp);
+      const allowed = [DATA_DIR.toLowerCase(), LEGACY_WORK.toLowerCase(), path.resolve('C:\\Users\\pickl\\.gemini\\antigravity\\brain').toLowerCase()];
+      if (!allowed.some(r => resolved.toLowerCase().startsWith(r)) || !fs.existsSync(resolved)) {
+        return sendJson(res, 404, { error: 'Image not accessible' });
+      }
+      const ext = path.extname(resolved).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME[ext] || 'image/png', 'Cache-Control': 'no-cache' });
+      res.end(fs.readFileSync(resolved));
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/api/vision') {
+      const b = await readJsonBody(req);
+      const r = await visionInspect({
+        imagePath: b.imagePath,
+        prompt: b.prompt || 'Describe what is visible and list any visual bugs, layout overlaps, or clipping issues.',
+        jsonMode: !!b.jsonMode,
+        cwd: b.cwd || config.defaultWorkspace,
+      });
+      return sendJson(res, 200, r);
+    }
+
+    // ---- A2A Agent Cards & OpenAI-Compatible Proxy ----
+    if (req.method === 'GET' && (pathname === '/.well-known/agent.json' || pathname === '/agents')) {
+      const probes = await Promise.all(Object.values(NODES).map(probeNode));
+      const agentCards = probes.map(p => ({
+        name: p.name,
+        hostLabel: p.hostLabel,
+        id: p.id,
+        protocol: 'a2a-local/1.0',
+        endpoint: `http://${HOST}:${PORT}/v1/chat/completions`,
+        directEndpoint: `http://${p.host}:${p.port}/v1`,
+        model: p.vision ? 'workbench-vision' : p.model,
+        aliases: p.aliases,
+        gpu: p.gpu,
+        capabilities: { streaming: true, tools: true, vision: p.vision, skills: p.capabilities },
+        status: !p.online ? 'offline' : (p.busy ? 'busy' : 'idle'),
+        pingMs: p.pingMs,
+        slots: p.slots,
+      }));
+      if (pathname === '/.well-known/agent.json') {
+        return sendJson(res, 200, {
+          name: 'Distragent 3-GPU Syndicate',
+          description: '100% local multi-GPU distributed AI agent cluster.',
+          url: `http://${HOST}:${PORT}`,
+          version: '1.0.0',
+          agents: agentCards,
+        });
+      }
+      return sendJson(res, 200, { agents: agentCards, activeTasks: activeProcs.size });
+    }
+
+    if (req.method === 'GET' && pathname === '/v1/models') {
+      const probes = await Promise.all(Object.values(NODES).map(probeNode));
+      const now = Math.floor(Date.now() / 1000);
+      const data = [
+        { id: 'workbench-auto', object: 'model', created: now, owned_by: 'distragent' },
+        ...probes.filter(p => p.online).flatMap(p => {
+          const list = [{ id: p.model, object: 'model', created: now, owned_by: p.id, gpu: p.gpu, vision: p.vision }];
+          if (p.vision && p.model !== 'workbench-vision') {
+            list.push({ id: 'workbench-vision', object: 'model', created: now, owned_by: p.id, gpu: p.gpu, vision: true });
+          }
+          return list;
+        }),
+      ];
+      return sendJson(res, 200, { object: 'list', data });
+    }
+
+    if (req.method === 'POST' && pathname === '/v1/chat/completions') {
+      const body = await readJsonBody(req);
+      const isVision = hasImageContent(body) || String(body.model || '').toLowerCase().includes('vision');
+      const target = await resolveTarget(body.model, isVision);
+      const upstreamBody = { ...body, model: target.model };
+      const upstreamRes = await fetch(`http://${target.host}:${target.port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(upstreamBody),
+      });
+      const headers = {
+        'Content-Type': upstreamRes.headers.get('content-type') || 'application/json',
+        'Access-Control-Allow-Origin': '*',
+        'X-Workbench-Node': target.id,
+        'X-Workbench-GPU': target.gpu,
+      };
+      if (body.stream) { headers['Cache-Control'] = 'no-cache'; headers['Connection'] = 'keep-alive'; }
+      res.writeHead(upstreamRes.status, headers);
+      if (upstreamRes.body) {
+        for await (const chunk of upstreamRes.body) res.write(chunk);
+      }
+      res.end();
+      return;
+    }
+
+    // ---- Static React SPA Serving (dist/) ----
+    const safeRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    let filePath = path.join(DIST_DIR, safeRel);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(DIST_DIR, 'index.html');
+    }
+    if (fs.existsSync(filePath)) {
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000' });
+      res.end(fs.readFileSync(filePath));
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Dist build missing. Run `npm run build` first.' });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`Distragent listening on http://${HOST}:${PORT}`);
+  console.log(`  Web UI:     http://${HOST}:${PORT}/`);
+  console.log(`  OpenAI API: http://${HOST}:${PORT}/v1/chat/completions`);
+  console.log(`  A2A Cards:  http://${HOST}:${PORT}/.well-known/agent.json`);
+});
