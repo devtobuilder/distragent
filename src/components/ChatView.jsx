@@ -45,8 +45,8 @@ function describeActiveWork(m) {
   return `Starting on ${m.node ? String(m.node).toUpperCase() : 'local GPU'}…`;
 }
 
-function WorkingStatusBar({ message, activeWorkers = [], onStopAll }) {
-  const isWorking = !!(message?.inProgress || message?.finalizing || activeWorkers.length > 0);
+function WorkingStatusBar({ message }) {
+  const isWorking = !!(message?.inProgress || message?.finalizing);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!isWorking) return;
@@ -56,17 +56,9 @@ function WorkingStatusBar({ message, activeWorkers = [], onStopAll }) {
 
   if (!isWorking) return null;
   const elapsed = Math.max(0, now - (message.startedAt || now));
-  let label;
-  if (message?.finalizing) {
-    label = 'Summarizing results from all GPU nodes';
-  } else if (!message.inProgress && activeWorkers.length > 0) {
-    const nodeNames = [...new Set(activeWorkers.flatMap((c) => c.nodes || [c.node || 'GPU']))]
-      .map((n) => String(n).toUpperCase())
-      .join(', ');
-    label = `${activeWorkers.length} GPU worker${activeWorkers.length === 1 ? '' : 's'} running (${nodeNames})`;
-  } else {
-    label = describeActiveWork(message).replace(/…$/, '');
-  }
+  const label = message?.finalizing
+    ? 'Summarizing results from all GPU nodes'
+    : describeActiveWork(message).replace(/…$/, '');
 
   return (
     <div className="mt-1.5 inline-flex items-center gap-1.5 text-[13px] text-[#8e8e8e] select-none flex-wrap">
@@ -158,15 +150,16 @@ function formatActionLabel(tc, linkedCard) {
     case 'delegate_node': {
       const node = String(a.node || 'node').toUpperCase();
       const target = Array.isArray(a.files) && a.files.length ? a.files.join(', ') : (a.title || 'task');
-      if (linkedCard?.status === 'running') return `Running on ${node} · ${target}`;
-      if (linkedCard?.status === 'done') return `Delegated to ${node} · ${target}`;
-      if (linkedCard?.status === 'failed') return `${node} failed · ${target}`;
-      return active ? `Delegating to ${node} · ${target}` : `Delegated to ${node} · ${target}`;
+      if (linkedCard?.status === 'running') return `Working… on ${node} · ${target}`;
+      if (linkedCard?.status === 'done') return `Done on ${node} · ${target}`;
+      if (linkedCard?.status === 'failed') return `Failed on ${node} · ${target}`;
+      return active ? `Working… delegating to ${node} · ${target}` : `Delegated to ${node} · ${target}`;
     }
     case 'dispatch_swarm':
-      return linkedCard?.status === 'running'
-        ? `Running 3-GPU Swarm · ${a.title || 'task'}`
-        : `Dispatched 3-GPU Swarm · ${a.title || 'task'}`;
+      if (linkedCard?.status === 'running') return `Working… on 3-GPU Swarm · ${a.title || 'task'}`;
+      if (linkedCard?.status === 'done') return `Done on 3-GPU Swarm · ${a.title || 'task'}`;
+      if (linkedCard?.status === 'failed') return `Failed on 3-GPU Swarm · ${a.title || 'task'}`;
+      return `Dispatched 3-GPU Swarm · ${a.title || 'task'}`;
     default: {
       const s = summarizeToolArgs(tc.name, a);
       return s ? `${tc.name} ${s}` : tc.name;
@@ -174,8 +167,9 @@ function formatActionLabel(tc, linkedCard) {
   }
 }
 
-function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, onStopCard, linkedCard }) {
+function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, linkedCard }) {
   const [open, setOpen] = useState(!!defaultOpen);
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => { setOpen(!!defaultOpen); }, [defaultOpen]);
 
   const running = tc.status === 'running';
@@ -183,14 +177,25 @@ function ToolCallCard({ tc, defaultOpen, onOpenKanbanCard, onStopCard, linkedCar
   const workerRunning = linkedCard?.status === 'running';
   const workerDone = linkedCard?.status === 'done';
   const workerFailed = linkedCard?.status === 'failed';
+
+  useEffect(() => {
+    if (!workerRunning) return;
+    const id = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(id);
+  }, [workerRunning]);
+
   const label = formatActionLabel(tc, linkedCard);
   const recentLogs = (linkedCard?.logs || []).slice(-8);
 
+  const workerElapsedMs = workerRunning && linkedCard?.startedAt
+    ? Math.max(0, now - new Date(linkedCard.startedAt).getTime())
+    : 0;
+
   const metaSuffix = linkedCard
     ? workerRunning
-      ? `${linkedCard.logs?.length || 0} logs`
+      ? `${formatElapsed(workerElapsedMs)}`
       : workerDone
-      ? `done${linkedCard.durationSec != null ? ` · ${linkedCard.durationSec}s` : ''}`
+      ? `${linkedCard.durationSec != null ? formatElapsed(linkedCard.durationSec * 1000) : ''}`
       : workerFailed
       ? `exit ${linkedCard.exitCode ?? 1}`
       : linkedCard.status
@@ -1329,11 +1334,7 @@ export default function ChatView({
 
                         return (
                           <>
-                            <WorkingStatusBar
-                              message={m}
-                              activeWorkers={activeWorkers}
-                              onStopAll={() => stopAllActive(activeWorkers)}
-                            />
+                            <WorkingStatusBar message={m} />
 
                             {!m.inProgress && !m.finalizing && activeWorkers.length === 0 && (m.content || m.finalReport || m.toolCalls?.length > 0) && (
                               <div className="flex items-center gap-2 mt-2 text-[11px] text-[#7a7a7a]">
