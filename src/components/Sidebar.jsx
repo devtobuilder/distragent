@@ -24,6 +24,9 @@ export default function Sidebar({
   onSelectChat,
   onDeleteChat,
   agents,
+  clusterStatus,
+  tunnelStatus,
+  onSwitchCluster,
   runningCount,
   onOpenSecurity,
   onOpenPersonalization,
@@ -323,12 +326,47 @@ export default function Sidebar({
                 />
               ))}
             </div>
-            <span className="text-xs font-medium text-[#d4d4d4]">
-              {onlineCount}/{agents.length || 3} GPUs Online
+            <span className="text-xs font-medium text-[#d4d4d4] truncate">
+              {clusterStatus?.switching
+                ? `Switching (${clusterStatus.progress || 0}%)…`
+                : agents.some((a) => a.id === 'pool' && a.status !== 'offline')
+                ? '27B Pool + Vision'
+                : `${onlineCount}/${agents.length || 3} GPUs Online`}
             </span>
           </div>
-          <span className="text-[10px] font-medium text-[#8e8e8e]">:18000</span>
+          <span className="text-[10px] font-medium text-[#8e8e8e]">
+            {clusterStatus?.speed?.genTokPerSec ? `${clusterStatus.speed.genTokPerSec} t/s` : ':18000'}
+          </span>
         </button>
+
+        {onSwitchCluster && (
+          <div className="flex gap-1.5">
+            <button
+              onClick={() => onSwitchCluster('pool2')}
+              disabled={clusterStatus?.switching}
+              title="Start or reload 2-GPU 27B Pool (Main + Dell Ethernet, Laptop Vision stays active)"
+              className={`flex-1 px-2 py-1 rounded-lg text-[10.5px] font-medium border transition cursor-pointer disabled:opacity-50 ${
+                clusterStatus?.activeMode === 'pool2'
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  : 'bg-[#212121] border-white/[0.07] text-[#b4b4b4] hover:text-white hover:bg-[#2a2a2a]'
+              }`}
+            >
+              {clusterStatus?.switching && clusterStatus?.targetMode === 'pool2' ? 'Loading 27B…' : '27B Pool'}
+            </button>
+            <button
+              onClick={() => onSwitchCluster('daily')}
+              disabled={clusterStatus?.switching}
+              title="Switch to 3 separate daily GPU models"
+              className={`flex-1 px-2 py-1 rounded-lg text-[10.5px] font-medium border transition cursor-pointer disabled:opacity-50 ${
+                clusterStatus?.activeMode === 'daily'
+                  ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                  : 'bg-[#212121] border-white/[0.07] text-[#b4b4b4] hover:text-white hover:bg-[#2a2a2a]'
+              }`}
+            >
+              {clusterStatus?.switching && clusterStatus?.targetMode === 'daily' ? 'Loading…' : '3-GPU Daily'}
+            </button>
+          </div>
+        )}
 
         <button
           onClick={onOpenPersonalization}
@@ -346,6 +384,11 @@ export default function Sidebar({
           <span className="flex items-center gap-2">
             <Lock className="w-3.5 h-3.5" /> Remote HTTPS &amp; Auth
           </span>
+          {tunnelStatus?.running && (
+            <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[9.5px] font-semibold flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> LIVE
+            </span>
+          )}
         </button>
       </div>
 

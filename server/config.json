@@ -4,6 +4,19 @@
   "allowLocalhostBypass": true,
   "nodes": [
     {
+      "id": "pool",
+      "name": "27B Pooled Brain",
+      "hostLabel": "Omen 30L + Dell 790 (Ethernet)",
+      "gpu": "RTX 3080 10GB + RTX 2070 8GB (18GB Pool)",
+      "host": "127.0.0.1",
+      "port": 18083,
+      "model": "workbench-pooled",
+      "aliases": ["workbench-pooled", "pool", "27b", "brain"],
+      "capabilities": ["code", "architecture", "multi-file", "review", "surgical-edit", "bugfix", "tools"],
+      "vision": false,
+      "priority": 0
+    },
+    {
       "id": "main",
       "name": "Main Coder",
       "hostLabel": "HP Omen 30L",

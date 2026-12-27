@@ -16,9 +16,17 @@ const readline = require('node:readline');
 const { spawn, execSync } = require('node:child_process');
 const { buildRepoMap, createCheckpoint, listCheckpoints, undoCheckpoint } = require('./Repo-Map.cjs');
 const { visionInspect } = require('./Vision-Tool.cjs');
+const { buildToolEnv } = require('./Tool-Manager.cjs');
+const { verifyProjectAsync } = require('./Verify-Project.cjs');
+const { readProjectContext } = require('./Project-Context.cjs');
+const config = require('../config.json');
+if (process.send) {
+  process.once('disconnect', () => process.exit(1));
+  process.channel?.unref();
+}
 
 const OUT_DIR = __dirname;
-const ROUTER_URL = 'http://127.0.0.1:18000';
+const ROUTER_URL = 'http://127.0.0.1:' + (process.env.DISTRAGENT_PORT || config.port || 18000);
 const C = {
   reset: '\x1b[0m', dim: '\x1b[2m', bold: '\x1b[1m',
   cyan: '\x1b[36m', green: '\x1b[32m', yellow: '\x1b[33m', red: '\x1b[31m', magenta: '\x1b[35m',
@@ -43,6 +51,8 @@ function parseCliArgs(argv) {
     if (a === '--no-think') { cfg.noThink = true; continue; }
     if (a === '--browser') { cfg.browser = true; continue; }
     if (a === '--headed') { cfg.browser = true; cfg.headed = true; continue; }
+    if (a === '--workers-only') { cfg.workersOnly = true; continue; }
+    if (a === '--require-three') { cfg.requireThree = true; continue; }
     if (a === '--no-worktree') { cfg.worktree = false; continue; }
     rest.push(a);
   }
@@ -55,19 +65,6 @@ async function ensureRouter() {
     const h = await fetch(`${ROUTER_URL}/health`, { signal: AbortSignal.timeout(1000) });
     if (h.ok) return true;
   } catch {}
-  const child = spawn(process.execPath, [path.join(OUT_DIR, 'Workbench-Router.cjs')], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-  });
-  child.unref();
-  for (let i = 0; i < 15; i++) {
-    await new Promise(r => setTimeout(r, 200));
-    try {
-      const h = await fetch(`${ROUTER_URL}/health`, { signal: AbortSignal.timeout(800) });
-      if (h.ok) return true;
-    } catch {}
-  }
   return false;
 }
 
@@ -91,84 +88,290 @@ function runSubprocess(script, args, cwd) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [path.join(OUT_DIR, script), ...args], {
       cwd,
-      stdio: 'inherit',
+      stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
     });
+    child.once('error', error => console.error(error.message));
     child.on('close', (code) => resolve(code ?? 1));
   });
 }
 
-async function generatePlan(goal, cwd) {
+async function generatePlan(goal, cwd, previousError = '', requireThree = false, endpoint = null) {
   const repoMap = buildRepoMap(cwd, 2200);
+  const workspaceNotes = readProjectContext(cwd);
   const prompt = [
     'Break this engineering goal into a clean, non-overlapping multi-GPU syndicate plan across up to 3 local nodes:',
-    '- main (RTX 3080): primary code / main integration',
-    '- dell (RTX 2070): surgical edits / UI / environment / review',
-    '- laptop (RTX 2070 Max-Q + Vision): new self-contained modules / audio / effects / visual QA',
+    'Prefer main for planning and implementation, dell for review, debugging and regression tests, laptop for bounded extraction or summarization of one or two inputs. Give laptop at most two lightweight files, no executable code or test scripts.',
+    '- main (RTX 3080, 9B coding model): PRIMARY heavy logic, core engines, math/physics/DSP, main integration, and complex verification/test scripts',
+    '- dell (RTX 2070, 9B coding/review model): SECONDARY heavy logic, backend API routes, audio/game subsystems, bugfixes, and unit/verification scripts (`verify.cjs`, `*.test.*`)',
+    '- laptop (RTX 2070 Max-Q, 4B LIGHTWEIGHT multimodal Vision model on Wi-Fi): LIGHTWEIGHT files ONLY — HTML/CSS layouts, static UI templates, README/docs, config/schema files (`wrangler.toml`, `schema.sql`, `package.json`), or post-merge `stage: "qa"` Vision/browser inspection.',
     '',
-    'RULES:',
+    'STRICT NODE-STRENGTH & FILE-OWNERSHIP RULES:',
     '1. Every file may belong to AT MOST ONE node (strict zero overlap!).',
-    '2. Specify exact shared export names / DOM IDs in "contract" so all nodes match.',
-    '3. Keep each task concise and specific. Omit nodes that are not needed.',
-    '4. Return ONLY valid JSON matching:',
-    '{"summary": string, "contract": string, "tasks": [{"node": "main"|"dell"|"laptop", "files": [string], "task": string}], "verifyCmd": string|null}',
+    '2. NEVER assign `verify.cjs`, complex multi-file integration/mixers, audio DSP synthesis, game-physics engines, or heavy TypeScript logic to `laptop` (4B). Always assign `verify.cjs` and complex logic to `main` or `dell` (9B), and give `laptop` the lightweight HTML/CSS/docs/config/QA files.',
+    '3. Specify exact shared export names / DOM IDs / function signatures in "contract" so all nodes match.',
+    '4. Keep each task concise and specific. Use all three nodes when requested and the work can be split into independent file assignments.',
+    '5. Task fields: "stage": "build" | "qa" (default "build"; ALWAYS use "qa" for any lane that creates/edits unit tests (`*.test.*`, `*.spec.*`, `verify.cjs`, `tests/*`) OR runs E2E/Playwright/Vision QA so tests are written AFTER build lanes merge and see real implemented signatures!) and "thinking": true | false (set true for complex math/physics/DSP/debugging/architecture tasks on main/dell; ALWAYS keep false for laptop 4B or straightforward edits).',
+    requireThree ? 'This run requires exactly three distinct assignments, one each for main, dell, and laptop. Give each a meaningful independent task and exact, disjoint files matching its GPU strength.' : '',
+    '6. Return ONLY valid JSON matching:',
+    JSON.stringify({
+      summary: 'Brief summary',
+      contract: 'Shared constraints',
+      tasks: (requireThree ? ['main', 'dell', 'laptop'] : ['main']).map(node => ({
+        node,
+        stage: node === 'laptop' && requireThree ? 'build' : 'build',
+        thinking: false,
+        files: ['relative-file'],
+        task: 'Specific assignment',
+      })),
+    }),
     '',
     repoMap,
+    workspaceNotes ? 'Project conventions and current facts from distra.md:\n' + workspaceNotes : '',
+    previousError ? 'The previous proposed plan could not run: ' + previousError.slice(0, 320) + '. Return a corrected plan.' : '',
     '',
     `GOAL: ${goal}`,
   ].join('\n');
 
-  const res = await fetch(`${ROUTER_URL}/v1/chat/completions`, {
+  const planSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['summary', 'contract', 'tasks'],
+    properties: {
+      summary: { type: 'string' },
+      contract: { type: 'string' },
+      tasks: {
+        type: 'array',
+        minItems: requireThree ? 3 : 1,
+        maxItems: 3,
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['node', 'stage', 'thinking', 'files', 'task'],
+          properties: {
+            node: { type: 'string', enum: ['main', 'dell', 'laptop'] },
+            stage: { type: 'string', enum: ['build', 'qa'] },
+            thinking: { type: 'boolean' },
+            files: { type: 'array', items: { type: 'string' } },
+            task: { type: 'string' },
+          },
+        },
+      },
+    },
+  };
+
+  const res = await fetch(endpoint?.url || ROUTER_URL + '/v1/chat/completions', {
     method: 'POST',
+    signal: AbortSignal.timeout(120000),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: 'workbench-code',
+      model: endpoint?.model || 'workbench-code',
       messages: [
-        { role: 'system', content: 'You are a concise multi-GPU software architect. Output ONLY valid JSON, no markdown fences.' },
+        { role: 'system', content: 'You are a concise multi-GPU software architect. Keep every task string crisp (under 280 chars) and output ONLY valid JSON matching the schema.' },
         { role: 'user', content: prompt },
       ],
       temperature: 0.15,
-      max_tokens: 1800,
+      max_tokens: 6144,
+      response_format: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'swarm_plan',
+          strict: true,
+          schema: planSchema,
+        },
+      },
       chat_template_kwargs: { enable_thinking: false },
     }),
   });
   if (!res.ok) throw new Error(`Planner HTTP ${res.status}`);
   const data = await res.json();
+  if (data.choices?.[0]?.finish_reason === 'length') {
+    throw new Error('Planner JSON truncated at token limit; keep task descriptions concise');
+  }
   const raw = (data.choices?.[0]?.message?.content || '').trim();
   const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start === -1 || end === -1) throw new Error('Planner did not return JSON:\n' + raw.slice(0, 400));
+  const plan = JSON.parse(cleaned.slice(start, end + 1));
+  // Only constrain planner output. Manually pinned assignments still go through validatePlan.
+  const laptop = plan.tasks?.find(task => task?.node === 'laptop');
+  if (laptop) {
+    if (laptop.files?.length > 2 || laptop.files?.some(file => /\.(?:[cm]?[jt]sx?|py|rs|go|sh|ps1|cmd|bat)$/i.test(file))) {
+      throw new Error('Assign executable files to Main or Dell. Give Laptop at most two lightweight files or a bounded post-merge QA inspection.');
+    }
+    laptop.thinking = false;
+  }
+  // Auto-stage test-only lanes as 'qa' whenever at least one non-test build lane exists,
+  // so test writers always read the real merged implementation instead of inventing incompatible mocks.
+  const isTestFile = f => /(?:^|[\\/])tests?[\\/]|(?:\.test|\.spec)\.[cm]?[jt]sx?$|^(?:verify\.cjs)$/i.test(String(f || '').trim());
+  if (Array.isArray(plan.tasks) && plan.tasks.length > 1) {
+    const hasBuildLane = plan.tasks.some(t => t.stage !== 'qa' && Array.isArray(t.files) && t.files.some(f => !isTestFile(f)));
+    if (hasBuildLane) {
+      for (const t of plan.tasks) {
+        if (Array.isArray(t.files) && t.files.length > 0 && t.files.every(isTestFile)) {
+          t.stage = 'qa';
+        }
+      }
+    }
+  }
+  return plan;
+}
+
+async function generateMilestonePlan(goal, cwd, endpoint = null) {
+  const repoMap = buildRepoMap(cwd, 2000);
+  const workspaceNotes = readProjectContext(cwd);
+  const prompt = [
+    'Break this software goal into 2 to 5 sequential, verifiable execution milestones so a local 3-GPU coding cluster (two 9B models + one 4B model) can execute the project cleanly over time without running out of context tokens.',
+    '',
+    'MILESTONE DESIGN RULES:',
+    '1. Order milestones strictly from foundation -> core features -> UI/integration -> verification/polish.',
+    '2. Keep EACH milestone small and self-contained (2-5 files max) so every milestone finishes cleanly in one focused pass and leaves the workspace building/passing.',
+    '3. Each milestone must have a clear `goal` (concrete filenames, exports, and scope — no vague filler) and concrete `acceptanceCriteria` verifiable OFFLINE in one finite command (`npm test`, `node --test`, `vitest run`, `npm run build`, `tsc --noEmit`, or in-process `handler.fetch(new Request(...), env)` tests). NEVER write acceptance criteria requiring live foreground servers (`wrangler dev`, `vite`, `npm run dev`, `curl localhost:*`) or cloud deployments (`wrangler deploy`).',
+    '4. Set `mode` to `"swarm"` when the milestone naturally splits into 3 disjoint parallel files (e.g., core logic + tests + HTML/CSS/config), or `"coder"` when it is a tight 1-2 file sequential change.',
+    '5. Set `enableThinking` to `true` ONLY for math/physics/DSP/complex-engine milestones; set `false` for straightforward UI, CRUD, config, or glue milestones.',
+    '6. Keep every string crisp and concise.',
+    '',
+    repoMap,
+    workspaceNotes ? 'Project conventions and current facts from distra.md:\n' + workspaceNotes : '',
+    '',
+    `PROJECT GOAL: ${goal}`,
+  ].filter(Boolean).join('\n');
+
+  const milestoneSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['title', 'summary', 'milestones'],
+    properties: {
+      title: { type: 'string' },
+      summary: { type: 'string' },
+      milestones: {
+        type: 'array',
+        minItems: 2,
+        maxItems: 5,
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['title', 'goal', 'mode', 'enableThinking', 'acceptanceCriteria'],
+          properties: {
+            title: { type: 'string' },
+            goal: { type: 'string' },
+            mode: { type: 'string', enum: ['swarm', 'coder'] },
+            enableThinking: { type: 'boolean' },
+            acceptanceCriteria: { type: 'string' },
+          },
+        },
+      },
+    },
+  };
+
+  const res = await fetch(endpoint?.url || ROUTER_URL + '/v1/chat/completions', {
+    method: 'POST',
+    signal: AbortSignal.timeout(120000),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: endpoint?.model || 'workbench-code',
+      messages: [
+        { role: 'system', content: 'You are a pragmatic technical lead breaking a project into small, sequential, independently verifiable milestones for local 9B/4B coding agents. Output ONLY valid JSON matching the schema.' },
+        { role: 'user', content: prompt },
+      ],
+      temperature: 0.15,
+      max_tokens: 6144,
+      response_format: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'milestone_plan',
+          strict: true,
+          schema: milestoneSchema,
+        },
+      },
+      chat_template_kwargs: { enable_thinking: false },
+    }),
+  });
+  if (!res.ok) throw new Error(`Milestone Planner HTTP ${res.status}`);
+  const data = await res.json();
+  if (data.choices?.[0]?.finish_reason === 'length') {
+    throw new Error('Milestone planner JSON truncated at token limit; keep milestone descriptions concise');
+  }
+  const raw = (data.choices?.[0]?.message?.content || '').trim();
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end === -1) throw new Error('Milestone planner did not return JSON:\n' + raw.slice(0, 400));
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
 function detectVerifyCmd(cwd) {
-  const racingTest = path.join(OUT_DIR, 'Test-RacingGame.cjs');
-  if (fs.existsSync(path.join(cwd, 'serve.cjs')) && fs.existsSync(racingTest)) {
-    return `"${process.execPath}" "${racingTest}"`;
-  }
   const pkg = path.join(cwd, 'package.json');
   if (fs.existsSync(pkg)) {
     try {
       const j = JSON.parse(fs.readFileSync(pkg, 'utf8'));
-      if (j.scripts?.test && !j.scripts.test.includes('no test specified')) return 'npm test';
+      if (j.scripts?.verify) return 'npm.cmd run verify';
+      if (j.scripts?.test && !j.scripts.test.includes('no test specified')) return 'npm.cmd test';
+      if (j.scripts?.build) return 'npm.cmd run build';
     } catch {}
+  }
+  if (fs.existsSync(path.join(cwd, 'verify.cjs'))) {
+    return `"${process.execPath}" "${path.join(cwd, 'verify.cjs')}"`;
+  }
+  const racingTest = path.join(OUT_DIR, 'Test-RacingGame.cjs');
+  if (fs.existsSync(path.join(cwd, 'serve.cjs')) && fs.existsSync(racingTest)) {
+    return `"${process.execPath}" "${racingTest}"`;
   }
   return null;
 }
 
+function validatePlan(plan, cwd, requireThree = false) {
+  const nodes = new Set();
+  const owned = new Set();
+  if (!Array.isArray(plan?.tasks) || !plan.tasks.length) throw new Error('Planner returned no worker assignments.');
+  if (requireThree && plan.tasks.length !== 3) throw new Error(`Planner assigned ${plan.tasks.length} worker(s), but this run requires Main, Dell, and Laptop.`);
+  for (const task of plan.tasks) {
+    if (!['main', 'dell', 'laptop'].includes(task?.node) || nodes.has(task.node)) throw new Error('Planner returned an invalid or duplicate worker node.');
+    nodes.add(task.node);
+    task.stage = task.stage === 'qa' ? 'qa' : 'build';
+    task.thinking = Boolean(task.thinking);
+    if (typeof task.task !== 'string' || !task.task.trim() || !Array.isArray(task.files)) throw new Error('Planner returned an incomplete worker assignment.');
+    if (plan.tasks.length > 1 && task.stage !== 'qa' && !task.files.length) throw new Error('Parallel worker assignments require explicit owned files.');
+    for (const file of task.files) {
+      if (typeof file !== 'string' || !file.trim() || file.includes(',')) throw new Error('Planner returned an invalid file name.');
+      const rel = path.relative(cwd, path.resolve(cwd, file));
+      const key = process.platform === 'win32' ? rel.toLowerCase() : rel;
+      if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel) || owned.has(key)) throw new Error('Planner returned overlapping or out-of-workspace files: ' + file);
+      if (fs.statSync(path.resolve(cwd, rel), { throwIfNoEntry: false })?.isDirectory()) throw new Error('Assign exact files, not a directory: ' + file);
+      owned.add(key);
+    }
+  }
+  return plan;
+}
+
 async function runSwarmPipeline(goal, cfg, planOverride = null) {
   console.log(`\n${C.cyan}${C.bold}[SYNDICATE] Planning multi-GPU split...${C.reset}`);
-  const plan = planOverride || await generatePlan(goal, cfg.cwd);
+  let plan;
+  let planningError;
+  if (planOverride) {
+    plan = validatePlan(planOverride, cfg.cwd, cfg.requireThree);
+  } else {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        plan = validatePlan(await generatePlan(goal, cfg.cwd, planningError?.message, cfg.requireThree), cfg.cwd, cfg.requireThree);
+        break;
+      } catch (error) {
+        planningError = error;
+        console.error(`[SYNDICATE] Plan attempt ${attempt}/3: ${error.message}`);
+      }
+    }
+    if (!plan) throw planningError;
+  }
   console.log(`${C.bold}Summary:${C.reset} ${plan.summary}`);
   if (plan.contract) console.log(`${C.dim}Contract: ${plan.contract}${C.reset}`);
-  for (const t of plan.tasks || []) {
-    console.log(`  ${C.yellow}[${t.node.toUpperCase()}]${C.reset} files=[${(t.files || []).join(', ')}] -> ${t.task}`);
+  for (const t of plan.tasks) {
+    console.log(`  ${C.yellow}[${t.node.toUpperCase()}]${C.reset} files=[${t.files.join(', ')}] -> ${t.task}`);
   }
 
   const swarmArgs = ['--cwd', cfg.cwd];
   if (cfg.worktree) swarmArgs.push('--worktree');
   if (cfg.noThink) swarmArgs.push('--no-think');
-  swarmArgs.push('--max-turns', '8');
+  swarmArgs.push('--max-turns', '24');
 
   for (const t of plan.tasks || []) {
     if (!['main', 'dell', 'laptop'].includes(t.node)) continue;
@@ -180,47 +383,32 @@ async function runSwarmPipeline(goal, cfg, planOverride = null) {
   }
 
   console.log(`\n${C.cyan}${C.bold}[SYNDICATE] Executing across local GPUs...${C.reset}`);
-  await runSubprocess('Local-Swarm.cjs', swarmArgs, cfg.cwd);
-
-  const verifyCmd = plan.verifyCmd || detectVerifyCmd(cfg.cwd);
-  if (verifyCmd) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      console.log(`\n${C.cyan}${C.bold}[VERIFY ${attempt}/2]${C.reset} ${verifyCmd}`);
-      try {
-        const out = execSync(verifyCmd, { cwd: cfg.cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 90000 });
-        console.log(`${C.green}${C.bold}VERIFICATION PASSED!${C.reset}`);
-        const shotMatch = out.match(/screenshot=([^\s\r\n]+\.png)/i);
-        if (shotMatch && fs.existsSync(shotMatch[1])) {
-          console.log(`${C.magenta}[VISION QA] Inspecting ${shotMatch[1]} on Laptop VLM...${C.reset}`);
-          try {
-            const v = await visionInspect({
-              imagePath: shotMatch[1],
-              prompt: `Inspect this rendered app screenshot after implementing: "${goal}". Check for visual defects, clipping, HUD overlap, or blank areas.`,
-              jsonMode: true,
-              cwd: cfg.cwd,
-            });
-            console.log(`${C.magenta}[VISION ${v.sec}s]${C.reset}\n${v.text}`);
-          } catch (ve) {
-            console.log(`${C.dim}[VISION skipped: ${ve.message}]${C.reset}`);
-          }
-        }
-        return;
-      } catch (err) {
-        const combined = `${err.stdout || ''}\n${err.stderr || ''}`.trim().slice(0, 1500);
-        console.log(`${C.red}Verification failed (attempt ${attempt}):${C.reset}\n${combined.slice(0, 500)}`);
-        if (attempt < 2) {
-          let targetFile = '';
-          const m = combined.match(/src[\\/]([a-zA-Z0-9_-]+\.js)/);
-          if (m) targetFile = path.join(cfg.cwd, 'src', m[1]);
-          console.log(`${C.yellow}[AUTO-HEAL] Routing failure to Dell (:18081)...${C.reset}`);
-          const healArgs = ['--node', 'dell', '--cwd', cfg.cwd, '--no-think', '--max-turns', '5'];
-          if (targetFile && fs.existsSync(targetFile)) healArgs.push('--files', targetFile);
-          healArgs.push(`Fix this exact verification failure immediately, run node --check, and stop:\n${combined}`);
-          await runSubprocess('Local-Coder.cjs', healArgs, cfg.cwd);
-        }
+  const workerExit = await runSubprocess('Local-Swarm.cjs', swarmArgs, cfg.cwd);
+  if (cfg.workersOnly) return workerExit;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const result = await verifyProjectAsync(cfg.cwd);
+    console.log('[VERIFY ' + attempt + '/3] ' + result.summary);
+    if (result.ok) {
+      const screenshot = result.details?.match(/screenshot=(.+?\.png)/i)?.[1];
+      if (screenshot && fs.existsSync(path.resolve(cfg.cwd, screenshot))) {
+        try {
+          const report = await visionInspect({ imagePath: screenshot, cwd: cfg.cwd, jsonMode: true });
+          console.log('[VISION] ' + report.text);
+        } catch (error) { console.warn('[VISION] ' + error.message); }
       }
+      if (workerExit !== 0) console.error('One or more assigned workers failed. Review the swarm summary.');
+      return workerExit;
     }
+    console.error(result.details);
+    if (attempt === 3) return 1;
+    const retry = await runSubprocess('Local-Coder.cjs', [
+      '--node', 'dell', '--cwd', cfg.cwd, '--no-think', '--max-turns', '22', '--task',
+      'Fix the project verification failure and preserve the original tests. Goal: ' + goal.slice(0, 1200) +
+        '\nDiagnostics:\n' + String(result.details || result.summary).slice(0, 6200),
+    ], cfg.cwd);
+    if (retry) console.error('[AUTO-HEAL] Repair worker exited ' + retry + '; rechecking the workspace.');
   }
+  return 1;
 }
 
 function printHelp() {
@@ -297,7 +485,7 @@ async function handleLine(line, cfg, state) {
     const rest = q.slice(8).trim();
     const headed = rest.startsWith('--headed ') || cfg.headed;
     const cleaned = rest.replace(/^--headed\s+/, '');
-    const args = ['--node', cfg.node === 'auto' ? 'main' : cfg.node, '--cwd', cfg.cwd, '--browser', '--router'];
+    const args = ['--node', cfg.node, '--cwd', cfg.cwd, '--browser', '--router'];
     if (headed) args.push('--headed');
     if (cfg.noThink) args.push('--no-think');
     args.push(`Use browser_open, browser_snapshot, browser_act, browser_screenshot, and vision_inspect as needed to complete this web task, then browser_close when done:\n${cleaned}`);
@@ -315,12 +503,12 @@ async function handleLine(line, cfg, state) {
   }
   if (q === '/run') {
     if (!state.lastPlan) { console.log('No plan staged. Use /plan <goal> first.'); return true; }
-    await runSwarmPipeline(state.lastGoal, cfg, state.lastPlan);
+    process.exitCode = await runSwarmPipeline(state.lastGoal, cfg, state.lastPlan);
     state.lastPlan = null;
     return true;
   }
   if (q.startsWith('/swarm ')) {
-    await runSwarmPipeline(q.slice(7).trim(), cfg);
+    process.exitCode = await runSwarmPipeline(q.slice(7).trim(), cfg);
     return true;
   }
 
@@ -335,9 +523,12 @@ async function handleLine(line, cfg, state) {
   return true;
 }
 
-(async () => {
+module.exports = { generatePlan, generateMilestonePlan, validatePlan };
+
+if (require.main === module) (async () => {
   const cfg = parseCliArgs(process.argv);
-  await ensureRouter();
+  const routerOnline = await ensureRouter();
+  if (!routerOnline && cfg.oneshot?.startsWith('/swarm ')) throw new Error('Distragent router is offline at ' + ROUTER_URL);
 
   if (cfg.oneshot) {
     await handleLine(cfg.oneshot, cfg, {});
@@ -361,4 +552,7 @@ async function handleLine(line, cfg, state) {
     });
   };
   promptNext();
-})();
+})().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

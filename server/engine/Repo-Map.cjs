@@ -4,6 +4,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', '.wb-snapshots', '.wb-worktrees', 'dist', 'build', '.next', '__pycache__']);
@@ -47,10 +48,12 @@ function walkFiles(dir, baseDir = dir, maxFiles = 80, out = []) {
     if (e.isDirectory()) {
       walkFiles(full, baseDir, maxFiles, out);
     } else if (CODE_EXTS.has(path.extname(e.name).toLowerCase())) {
-      const stat = fs.statSync(full);
-      if (stat.size <= 350 * 1024) {
-        out.push({ full, rel: path.relative(baseDir, full).replace(/\\/g, '/'), size: stat.size });
-      }
+      try {
+        const stat = fs.statSync(full);
+        if (stat.size <= 350 * 1024) {
+          out.push({ full, rel: path.relative(baseDir, full).replace(/\\/g, '/'), size: stat.size });
+        }
+      } catch {}
     }
   }
   return out;
@@ -162,71 +165,120 @@ function undoCheckpoint(cwd, checkpointId = null) {
   return { id: target.id, restored };
 }
 
-// ---- Isolated Worker Worktree (uses git worktree if repo is git, else clean isolated staging dir) ----
+// ---- Isolated worker workspace ----
+const WORKER_IGNORES = new Set([...IGNORE_DIRS, 'test-results', 'playwright-report', 'coverage']);
+
+function workerFiles(dir, base = dir, files = []) {
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return files; }
+  for (const entry of entries) {
+    if (WORKER_IGNORES.has(entry.name) || entry.name.startsWith('edge-test-profile')) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) workerFiles(full, base, files);
+    else if (entry.isFile()) files.push(path.relative(base, full).split(path.sep).join('/'));
+  }
+  return files;
+}
+
+function fileDigest(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
 function createWorkerWorktree(cwd, workerName) {
   const wtRoot = path.join(cwd, '.wb-worktrees');
-  const wtDir = path.join(wtRoot, `${workerName}_${Date.now()}`);
-  fs.mkdirSync(wtDir, { recursive: true });
-
-  const git = findGitExe();
-  const isGitRepo = git && fs.existsSync(path.join(cwd, '.git'));
-  if (isGitRepo) {
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const wtDir = fs.mkdtempSync(path.join(wtRoot, workerName + '-'));
+  const git = fs.existsSync(path.join(cwd, '.git')) && findGitExe();
+  let mode = 'copy';
+  if (git) {
     try {
       execFileSync(git, ['-C', cwd, 'worktree', 'add', '--detach', wtDir, 'HEAD'], { stdio: 'pipe' });
-      // Copy any uncommitted workspace modifications into the worktree so worker sees live state
-      const liveFiles = walkFiles(cwd, cwd, 120);
-      for (const f of liveFiles) {
-        const dst = path.join(wtDir, f.rel);
-        fs.mkdirSync(path.dirname(dst), { recursive: true });
-        fs.copyFileSync(f.full, dst);
-      }
-      return { mode: 'git', dir: wtDir, workerName, git, baseHashes: snapshotHashes(wtDir) };
+      mode = 'git';
     } catch {}
   }
 
-  // Pure-Node isolated workspace copy (fast, skips node_modules & large vendor libs via junction/copy)
-  const files = walkFiles(cwd, cwd, 150);
-  for (const f of files) {
-    const dst = path.join(wtDir, f.rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(f.full, dst);
+  const liveFiles = workerFiles(cwd);
+  if (mode === 'git') {
+    const live = new Set(liveFiles);
+    for (const rel of workerFiles(wtDir)) {
+      if (!live.has(rel)) fs.unlinkSync(path.join(wtDir, rel));
+    }
   }
-  return { mode: 'copy', dir: wtDir, workerName, git: null, baseHashes: snapshotHashes(wtDir) };
+
+  const baseHashes = new Map();
+  for (const rel of liveFiles) {
+    const source = path.join(cwd, rel);
+    const dest = path.join(wtDir, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(source, dest);
+    baseHashes.set(rel, fileDigest(dest));
+  }
+  const dependencies = path.join(cwd, 'node_modules');
+  if (fs.existsSync(dependencies)) {
+    try { fs.symlinkSync(dependencies, path.join(wtDir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir'); }
+    catch { /* Workers can inspect and edit source without installed dependencies. */ }
+  }
+  return { mode, dir: wtDir, workerName, git, baseHashes };
 }
 
-function snapshotHashes(dir) {
-  const map = new Map();
-  for (const f of walkFiles(dir, dir, 150)) {
-    try { map.set(f.rel, fs.readFileSync(f.full, 'utf8')); } catch {}
-  }
-  return map;
-}
-
-function mergeWorkerWorktree(cwd, wt, allowedFiles = []) {
-  const allowedSet = new Set(allowedFiles.map(f => path.relative(cwd, path.resolve(cwd, f)).replace(/\\/g, '/').toLowerCase()));
-  const after = snapshotHashes(wt.dir);
+function mergeWorkerWorktree(cwd, wt, allowedFiles = [], { cleanup = true } = {}) {
+  function key(rel) { return process.platform === 'win32' ? rel.toLowerCase() : rel; }
+  const allowed = new Set(allowedFiles.map(file => key(path.relative(cwd, path.resolve(cwd, file)).split(path.sep).join('/'))));
+  const baseByKey = new Map();
+  for (const [k, v] of wt.baseHashes.entries()) baseByKey.set(key(k), v);
+  const workerPaths = workerFiles(wt.dir);
+  const files = new Set([...workerPaths, ...wt.baseHashes.keys()]);
+  const after = new Set(workerPaths);
+  const afterByKey = new Set(workerPaths.map(key));
   const merged = [];
   const skipped = [];
+  const changes = [];
 
-  for (const [rel, content] of after.entries()) {
-    const prev = wt.baseHashes.get(rel);
-    if (prev === content) continue; // unchanged
-    if (allowedSet.size > 0 && !allowedSet.has(rel.toLowerCase())) {
+  for (const rel of files) {
+    const relKey = key(rel);
+    // Ignore server-managed context/plan files unless explicitly owned
+    if (!allowed.size && (relKey === 'distra.md' || relKey === 'plan.md')) continue;
+    const source = path.join(wt.dir, rel);
+    const dest = path.join(cwd, rel);
+    const base = wt.baseHashes.has(rel) ? wt.baseHashes.get(rel) : baseByKey.get(relKey);
+    const existsInWorker = after.has(rel);
+    // On Windows case-renames, skip synthetic delete of old casing when new casing exists
+    if (!existsInWorker && afterByKey.has(relKey)) continue;
+    const incoming = existsInWorker ? fileDigest(source) : undefined;
+    if (base === incoming) continue;
+    if (allowed.size && !allowed.has(relKey)) {
       skipped.push(rel);
       continue;
     }
-    const dst = path.join(cwd, rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.writeFileSync(dst, content, 'utf8');
+    const live = fs.existsSync(dest) ? fileDigest(dest) : undefined;
+    if (live === incoming) continue;
+    if (live !== base) throw new Error('Concurrent changes to ' + rel + '. Worker files are saved at ' + wt.dir);
+    changes.push({ rel, source, dest, incoming });
+  }
+  for (const { rel, source, dest, incoming } of changes) {
+    if (incoming === undefined) {
+      try { fs.unlinkSync(dest); } catch {}
+    } else {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(source, dest);
+    }
     merged.push(rel);
   }
 
-  // Cleanup worktree
-  if (wt.mode === 'git' && wt.git) {
-    try { execFileSync(wt.git, ['-C', cwd, 'worktree', 'remove', '--force', wt.dir], { stdio: 'ignore' }); } catch {}
+  if (cleanup) {
+    try { removeWorkerWorktree(cwd, wt); } catch {}
   }
-  try { fs.rmSync(wt.dir, { recursive: true, force: true }); } catch {}
   return { merged, skipped };
+}
+
+function removeWorkerWorktree(cwd, wt) {
+  if (wt.mode === 'git') {
+    try { execFileSync(wt.git, ['-C', cwd, 'worktree', 'remove', '--force', wt.dir], { stdio: 'ignore' }); }
+    catch {}
+  }
+  try {
+    fs.rmSync(wt.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 });
+  } catch {}
 }
 
 module.exports = {
@@ -237,6 +289,7 @@ module.exports = {
   undoCheckpoint,
   createWorkerWorktree,
   mergeWorkerWorktree,
+  removeWorkerWorktree,
 };
 
 if (require.main === module) {

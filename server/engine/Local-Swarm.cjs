@@ -14,6 +14,11 @@ const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { createCheckpoint, createWorkerWorktree, mergeWorkerWorktree } = require('./Repo-Map.cjs');
 
+if (process.send) {
+  process.once('disconnect', () => process.exit(1));
+  process.channel?.unref();
+}
+
 const args = process.argv.slice(2);
 let cwd = process.cwd();
 let useWorktree = false;
@@ -77,14 +82,14 @@ Promise.all(tasks.map(t => new Promise((resolve) => {
     return path.resolve(workCwd, rel);
   });
   const fileFlags = mappedFiles.length ? ['--files', mappedFiles.join(',')] : [];
-  const lockFlags = (!useWorktree && mappedFiles.length) ? ['--allowed-files', mappedFiles.join(',')] : [];
+  const lockFlags = mappedFiles.length ? ['--allowed-files', mappedFiles.join(',')] : [];
 
   const child = spawn(process.execPath, [
     coderScript, '--node', t.node, '--cwd', workCwd, '--quiet',
     ...fileFlags, ...lockFlags, ...extraFlags, t.prompt,
   ], {
     cwd: workCwd,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
 
   const prefixLines = (buf) => {
@@ -94,12 +99,20 @@ Promise.all(tasks.map(t => new Promise((resolve) => {
   };
   child.stdout.on('data', prefixLines);
   child.stderr.on('data', prefixLines);
+  child.once('error', error => console.error(`${tag} ${error.message}`));
   child.on('close', (code) => {
     const sec = ((Date.now() - t0) / 1000).toFixed(1);
     let mergeInfo = null;
-    if (wt) {
-      mergeInfo = mergeWorkerWorktree(cwd, wt, ownedList);
-      console.log(`${tag} Merged: [${mergeInfo.merged.join(', ')}]${mergeInfo.skipped.length ? ` (blocked out-of-scope: ${mergeInfo.skipped.join(', ')})` : ''}`);
+    if (wt && code === 0) {
+      try {
+        mergeInfo = mergeWorkerWorktree(cwd, wt, ownedList);
+        console.log(`${tag} Merged: [${mergeInfo.merged.join(', ')}]${mergeInfo.skipped.length ? ` (blocked out-of-scope: ${mergeInfo.skipped.join(', ')})` : ''}`);
+      } catch (error) {
+        code = 1;
+        console.error(`${tag} Merge failed: ${error.message}`);
+      }
+    } else if (wt) {
+      console.error(`${tag} Unmerged worker files saved at ${wt.dir}`);
     }
     console.log(`${tag} FINISHED exit=${code} (${sec}s)`);
     resolve({ node: t.node, code, sec, mergeInfo });
@@ -107,5 +120,8 @@ Promise.all(tasks.map(t => new Promise((resolve) => {
 }))).then((results) => {
   console.log('\n=== SWARM SUMMARY ===');
   for (const r of results) console.log(`  ${r.node}: exit=${r.code} (${r.sec}s)`);
-  process.exit(results.every(r => r.code === 0) ? 0 : 1);
+  process.exitCode = results.every(r => r.code === 0) ? 0 : 1;
+}).catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
 });

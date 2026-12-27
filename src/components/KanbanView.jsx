@@ -4,6 +4,7 @@ import {
   X, Eye, RotateCcw, Terminal, Rocket, Globe, Wrench, FlaskConical,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
+import { getSwarmWorkers } from '../lib/swarmWorkers.js';
 
 const COLUMNS = [
   { id: 'backlog', label: 'Backlog', dot: 'bg-zinc-400' },
@@ -17,6 +18,7 @@ const MODE_META = {
   coder: { label: 'Single GPU', icon: Wrench, cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25' },
   browse: { label: 'Browser Agent', icon: Globe, cls: 'bg-amber-500/15 text-amber-300 border-amber-500/25' },
   test: { label: 'Verify Suite', icon: FlaskConical, cls: 'bg-zinc-500/20 text-zinc-300 border-zinc-500/30' },
+  verify: { label: 'Project Verification', icon: FlaskConical, cls: 'bg-zinc-500/20 text-zinc-300 border-zinc-500/30' },
 };
 
 const CH_COLORS = {
@@ -29,6 +31,110 @@ const CH_COLORS = {
   SWARM: 'text-indigo-300',
   'AUTO-HEAL': 'text-orange-300',
 };
+
+const WORKER_STATUS_COLORS = {
+  planned: 'text-zinc-300',
+  running: 'text-amber-300',
+  done: 'text-emerald-300',
+  failed: 'text-red-300',
+};
+
+function SwarmAssignments({ card, cards, filter, onFilter }) {
+  const workers = getSwarmWorkers(card, cards);
+  const running = workers.filter(worker => worker.status === 'running').length;
+  return (
+    <section aria-label="Swarm workers" className="max-h-[46vh] shrink-0 overflow-y-auto border-b border-white/[0.08] px-5 py-3">
+      <div className="mb-2 flex items-baseline justify-between gap-2">
+        <h4 className="text-sm font-semibold text-white">Worker assignments</h4>
+        {workers.length > 0 && <span className="text-xs text-zinc-400">{running} running · {workers.length} assigned</span>}
+      </div>
+      {workers.length === 0 ? (
+        <p className="text-xs text-zinc-400">
+          {card.status === 'running' ? 'Waiting for a worker plan.' : 'No worker assignments recorded.'}
+        </p>
+      ) : (
+        <ul className="space-y-2">
+          {workers.map(worker => (
+            <li key={worker.node} className="rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong className={CH_COLORS[worker.node]}>{worker.node}</strong>
+                {worker.stage && (
+                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${
+                    worker.stage === 'qa'
+                      ? 'bg-fuchsia-500/15 border-fuchsia-500/25 text-fuchsia-200'
+                      : 'bg-white/[0.06] border-white/[0.08] text-zinc-300'
+                  }`}>
+                    {worker.stage === 'qa' ? 'QA' : 'Build'}
+                  </span>
+                )}
+                {worker.thinking && (
+                  <span className="rounded bg-amber-500/15 border border-amber-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                    Think
+                  </span>
+                )}
+                <span className={WORKER_STATUS_COLORS[worker.status] || 'text-zinc-400'}>
+                  {worker.label}{worker.status === 'failed' && worker.exitCode != null && worker.exitCode !== 'null' ? ` · exit ${worker.exitCode}` : ''}
+                </span>
+                {worker.status === 'running' && worker.livePhase && (
+                  <span className="rounded bg-sky-500/15 border border-sky-500/25 px-1.5 py-0.5 text-[10.5px] text-sky-200">
+                    {worker.livePhase}
+                  </span>
+                )}
+                {worker.attempt > 0 && <span className="text-xs text-zinc-300">Recovery {worker.attempt}</span>}
+                {worker.actualNode && worker.actualNode !== worker.node && (
+                  <span className="text-zinc-300">GPU after failover: {worker.actualNode}</span>
+                )}
+                {(worker.endedAt || worker.startedAt) && (
+                  <span className="text-zinc-400">{worker.endedAt ? 'Ended ' + worker.endedAt : 'Started ' + worker.startedAt}</span>
+                )}
+                <button type="button" aria-label={`Show ${worker.node} logs`} aria-pressed={filter === worker.node}
+                  className="ml-auto rounded px-2 py-1 text-sky-200 hover:bg-white/[0.08] aria-pressed:bg-sky-500/20"
+                  onClick={() => onFilter(worker.node)}>
+                  View logs
+                </button>
+              </div>
+              {worker.task && <p className="mt-1 leading-relaxed text-zinc-200">{worker.task}</p>}
+              {worker.files?.length > 0 && (
+                <ul aria-label={`${worker.node} owned files`} className="mt-1 flex flex-wrap gap-1">
+                  {worker.files.map(file => <li key={file}><code className="break-all rounded bg-black/25 px-1.5 py-0.5 text-zinc-300">{file}</code></li>)}
+                </ul>
+              )}
+              {(worker.editedFiles?.length > 0 || worker.lastCheck) && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {worker.editedFiles?.length > 0 && (
+                    <span className="rounded bg-emerald-500/15 border border-emerald-500/25 px-1.5 py-0.5 text-emerald-200 break-all">
+                      Edited: {worker.editedFiles.join(', ')}
+                    </span>
+                  )}
+                  {worker.lastCheck && (() => {
+                    const passed = typeof worker.lastCheck === 'object'
+                      ? Boolean(worker.lastCheck.ok ?? worker.lastCheck.passed)
+                      : /^(pass|ok|true)/i.test(String(worker.lastCheck));
+                    const checkLabel = typeof worker.lastCheck === 'object' && worker.lastCheck.command
+                      ? ` (${worker.lastCheck.command})`
+                      : '';
+                    return (
+                      <span className={`rounded px-1.5 py-0.5 font-medium border ${
+                        passed
+                          ? 'bg-emerald-500/15 border-emerald-500/25 text-emerald-200'
+                          : 'bg-red-500/15 border-red-500/25 text-red-200'
+                      }`}>
+                        Last check: {passed ? 'PASS' : 'FAIL'}{checkLabel}
+                      </span>
+                    );
+                  })()}
+                </div>
+              )}
+              {worker.status === 'running' && worker.lastAction && <p className="mt-1 break-all text-zinc-400">{worker.lastAction}</p>}
+              {worker.failure && <p className="mt-1 break-words text-red-300">{worker.failure}</p>}
+              {worker.mergedFiles?.length > 0 && <p className="mt-1 break-all text-emerald-300">Merged {worker.mergedFiles.join(', ')}</p>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 function getCardFailureReason(c) {
   if (!c) return '';
@@ -54,12 +160,16 @@ export default function KanbanView({
   onInspectScreenshot,
 }) {
   const [creating, setCreating] = useState(false);
+  const [manualPlan, setManualPlan] = useState(false);
+  const [planFields, setPlanFields] = useState({});
+  const [createError, setCreateError] = useState('');
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
   const [mode, setMode] = useState('swarm');
   const [node, setNode] = useState('auto');
   const [worktree, setWorktree] = useState(true);
   const [headed, setHeaded] = useState(false);
+  const [deepThink, setDeepThink] = useState(false);
   const [chFilter, setChFilter] = useState('ALL');
   const [mobileCol, setMobileCol] = useState('running');
   const [undoMsg, setUndoMsg] = useState('');
@@ -67,8 +177,26 @@ export default function KanbanView({
   const logPinnedRef = useRef(true);
 
   const selectedCard = cards.find((c) => c.id === selectedCardId) || null;
+  const boardCards = cards.filter(card => !card.lane);
+  const laneCards = selectedCard?.workflow?.plan
+    ? cards.filter(card => card.workflowId === selectedCard.workflowId && card.lane)
+    : [];
+  const selectedLogs = [...(selectedCard?.logs || []), ...laneCards.flatMap(lane => lane.logs || [])]
+    .map((entry, idx) => ({ entry, idx }))
+    .sort((a, b) => (a.entry.tsMs && b.entry.tsMs ? a.entry.tsMs - b.entry.tsMs : a.idx - b.idx))
+    .map(item => item.entry);
+  const selectedScreenshots = [...new Set([...(selectedCard?.screenshots || []), ...laneCards.flatMap(lane => lane.screenshots || [])])];
+  const workflow = selectedCard?.workflowId
+    ? cards.find(card => card.workflowId === selectedCard.workflowId && card.workflow)?.workflow
+    : null;
+  const canResume = ['paused', 'blocked'].includes(workflow?.status);
+  const canPause = workflow && ['collecting', 'queued', 'running', 'verifying', 'waiting'].includes(workflow.status);
+
+  const lastSelLog = selectedLogs[selectedLogs.length - 1];
+  const lastSelLogKey = `${selectedLogs.length}:${lastSelLog?.tsMs || ''}:${lastSelLog?.text?.slice(0, 40) || ''}`;
 
   useEffect(() => {
+    setChFilter('ALL');
     logPinnedRef.current = true;
     if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
   }, [selectedCardId]);
@@ -76,20 +204,37 @@ export default function KanbanView({
   useEffect(() => {
     if (!logPinnedRef.current) return;
     if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
-  }, [selectedCard?.logs?.length, chFilter]);
+  }, [lastSelLogKey, chFilter]);
 
   async function handleCreate(runNow) {
-    if (!prompt.trim() && !title.trim()) return;
-    const { card } = await api.createCard({
-      title: title.trim() || prompt.trim().slice(0, 72),
-      prompt: prompt.trim() || title.trim(),
+    if (!prompt.trim() && !title.trim() && !(mode === 'swarm' && manualPlan)) return;
+    setCreateError('');
+    const assignments = mode === 'swarm' && manualPlan ? ['main', 'dell', 'laptop'].map(node => ({
+      node, task: planFields[node]?.task?.trim() || '',
+      files: (planFields[node]?.files || '').split(/[\n,]+/).map(file => file.trim()).filter(Boolean),
+    })) : undefined;
+    let card;
+    try {
+      ({ card } = await api.createCard({
+      assignments,
+      title: title.trim() || prompt.trim().slice(0, 72) || 'Three-GPU run',
+      prompt: prompt.trim() || title.trim() || 'Complete the assigned work and verify the project.',
       mode,
       node,
       cwd,
       worktree,
       headed,
+      noThink: !deepThink,
+      ...(mode === 'swarm' ? { enableThinking: deepThink } : {}),
       runNow,
-    });
+      }));
+    } catch (error) {
+      setCreateError(error.message);
+      return;
+    }
+    setManualPlan(false);
+    setPlanFields({});
+    setDeepThink(false);
     setCreating(false);
     setTitle('');
     setPrompt('');
@@ -109,16 +254,21 @@ export default function KanbanView({
   }
 
   async function handleQuickTest() {
-    const { card } = await api.createCard({
-      title: 'Playwright 16-Check Verification Suite',
-      prompt: 'Run full verification suite',
-      mode: 'test',
-      node: 'main',
-      cwd,
-      runNow: true,
-    });
-    onRefreshCards();
-    if (card) onSelectCard(card.id);
+    try {
+      const { card } = await api.createCard({
+        title: 'Playwright 16-Check Verification Suite',
+        prompt: 'Run full verification suite',
+        mode: 'test',
+        node: 'main',
+        cwd,
+        runNow: true,
+      });
+      onRefreshCards();
+      if (card) onSelectCard(card.id);
+    } catch (e) {
+      setUndoMsg(e.message || 'Could not start test card');
+      setTimeout(() => setUndoMsg(''), 3500);
+    }
   }
 
   return (
@@ -168,7 +318,7 @@ export default function KanbanView({
       {/* Mobile Column Switcher Tabs */}
       <div className="md:hidden px-4 pt-3 flex items-center gap-1.5 overflow-x-auto shrink-0">
         {COLUMNS.map((col) => {
-          const cnt = cards.filter((c) => (c.column || 'backlog') === col.id).length;
+          const cnt = boardCards.filter((c) => (c.column || 'backlog') === col.id).length;
           const active = mobileCol === col.id;
           return (
             <button
@@ -190,7 +340,7 @@ export default function KanbanView({
       <div className="flex-1 overflow-y-auto md:overflow-x-auto p-4 md:p-6">
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 h-full">
           {COLUMNS.map((col) => {
-            const colCards = cards.filter((c) => (c.column || 'backlog') === col.id);
+            const colCards = boardCards.filter((c) => (c.column || 'backlog') === col.id);
             return (
               <div
                 key={col.id}
@@ -208,6 +358,7 @@ export default function KanbanView({
                   {colCards.map((c) => {
                     const mm = MODE_META[c.mode] || MODE_META.coder;
                     const MIcon = mm.icon;
+                    const swarmWorkers = getSwarmWorkers(c, cards);
                     return (
                       <div
                         key={c.id}
@@ -222,7 +373,7 @@ export default function KanbanView({
                           </span>
                           {c.status === 'running' && (
                             <span className="text-[11px] text-amber-300 font-medium animate-pulse">
-                              {c.retryCount > 0 ? `Auto-retry ${c.retryCount}/${c.maxRetries || 2}…` : 'Running…'}
+                              {c.retryCount > 0 && !c.workflow?.plan ? `Auto-retry ${c.retryCount}/${c.maxRetries || 2}…` : 'Running…'}
                             </span>
                           )}
                           {c.status === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-400" title="Completed cleanly (exit 0)" />}
@@ -240,15 +391,30 @@ export default function KanbanView({
                           {c.title}
                         </div>
 
+                        {c.workflow && (
+                          <p className="mb-2 text-[11px] text-sky-200">
+                            Workflow {c.workflow.status} · {c.workflow.reason}
+                          </p>
+                        )}
                         {c.status === 'failed' && (
                           <div className="mb-2 px-2.5 py-1.5 rounded-xl bg-red-500/10 border border-red-500/20 text-[11px] text-red-200/90 line-clamp-2">
                             {getCardFailureReason(c)}
                           </div>
                         )}
 
+                        {swarmWorkers.length > 0 && (
+                          <ul aria-label="Swarm worker status" className="mb-2 space-y-1">
+                            {swarmWorkers.map(worker => (
+                              <li key={worker.node} className="flex items-center justify-between gap-2 rounded-md bg-black/15 px-2 py-1 text-[11px]">
+                                <span className={`font-semibold ${CH_COLORS[worker.node]}`}>{worker.node}</span>
+                                <span className={WORKER_STATUS_COLORS[worker.status] || 'text-zinc-400'}>{worker.label}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                         <div className="flex items-center justify-between text-[11px] text-[#8e8e8e]">
                           <div className="flex items-center gap-1">
-                            {(c.nodes || [c.node || 'auto']).map((n) => (
+                            {swarmWorkers.length === 0 && (c.nodes || [c.node || 'auto']).map((n) => (
                               <span key={n} className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[#c4c4c4] uppercase text-[10px] font-semibold">
                                 {n}
                               </span>
@@ -260,11 +426,11 @@ export default function KanbanView({
                                 <Clock className="w-3 h-3" /> {c.durationSec}s
                               </span>
                             )}
-                            {c.status !== 'running' && col.id !== 'done' && (
+                            {((!c.workflowId && c.status !== 'running' && col.id !== 'done') || ['paused', 'blocked'].includes(c.workflow?.status)) && (
                               <button
                                 onClick={(e) => { e.stopPropagation(); api.runCard(c.id).then(onRefreshCards); onSelectCard(c.id); }}
                                 className="p-1 rounded-lg bg-white/10 hover:bg-white text-white hover:text-[#171717] transition cursor-pointer"
-                                title="Run card on local GPU(s)"
+                                title={c.workflow ? 'Resume workflow' : 'Run card on local GPU(s)'}
                               >
                                 <Play className="w-3 h-3 fill-current" />
                               </button>
@@ -296,7 +462,7 @@ export default function KanbanView({
       {/* New Card Modal */}
       {creating && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-xs z-50 flex items-center justify-center p-4" onClick={() => setCreating(false)}>
-          <div className="w-full max-w-lg rounded-3xl bg-[#212121] border border-white/[0.1] p-6 shadow-2xl space-y-4" onClick={(e) => e.stopPropagation()}>
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl bg-[#212121] border border-white/[0.1] p-6 shadow-2xl space-y-4" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-white">New Kanban Task Card</h3>
               <button onClick={() => setCreating(false)} className="p-1 rounded-lg hover:bg-white/10 text-[#9b9b9b] cursor-pointer">
@@ -347,7 +513,27 @@ export default function KanbanView({
                   </select>
                 </div>
               </div>
-              <div className="flex items-center gap-4 text-xs text-[#b4b4b4] pt-1">
+              {mode === 'swarm' && (
+                <fieldset className="space-y-2 text-xs">
+                  <label className="flex items-center gap-2 text-zinc-200">
+                    <input type="checkbox" checked={manualPlan} onChange={e => setManualPlan(e.target.checked)} />
+                    Assign tasks and files to each GPU
+                  </label>
+                  {manualPlan && ['main', 'dell', 'laptop'].map(node => (
+                    <div key={node} className="space-y-1.5 rounded-xl border border-white/10 p-3">
+                      <p className="font-semibold uppercase text-zinc-100">{node}</p>
+                      <input aria-label={node + ' task'} placeholder="Worker task" value={planFields[node]?.task || ''}
+                        onChange={e => setPlanFields(current => ({ ...current, [node]: { ...current[node], task: e.target.value } }))}
+                        className="w-full rounded bg-[#2f2f2f] px-2 py-1.5 text-white" />
+                      <textarea aria-label={node + ' owned files'} placeholder="Project-relative files, one per line" rows={2} value={planFields[node]?.files || ''}
+                        onChange={e => setPlanFields(current => ({ ...current, [node]: { ...current[node], files: e.target.value } }))}
+                        className="w-full rounded bg-[#2f2f2f] px-2 py-1.5 text-white" />
+                    </div>
+                  ))}
+                </fieldset>
+              )}
+              {createError && <p role="alert" className="text-sm text-red-300">{createError}</p>}
+              <div className="flex flex-wrap items-center gap-4 text-xs text-[#b4b4b4] pt-1">
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input type="checkbox" checked={worktree} onChange={(e) => setWorktree(e.target.checked)} />
                   Isolated Worktrees
@@ -355,6 +541,10 @@ export default function KanbanView({
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input type="checkbox" checked={headed} onChange={(e) => setHeaded(e.target.checked)} />
                   Visible Browser (--headed)
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer text-amber-200/90">
+                  <input type="checkbox" checked={deepThink} onChange={(e) => setDeepThink(e.target.checked)} />
+                  Deep Think (math/physics/complex debugging)
                 </label>
               </div>
             </div>
@@ -402,28 +592,59 @@ export default function KanbanView({
               <h3 className="text-base font-semibold text-white truncate mt-0.5">{selectedCard.title}</h3>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              {selectedCard.status === 'running' ? (
+              {selectedCard.status === 'running' || canPause ? (
                 <button onClick={() => api.cancelCard(selectedCard.id).then(onRefreshCards)} className="px-3 py-1.5 rounded-full bg-red-500/20 text-red-300 hover:bg-red-500/30 text-xs font-medium cursor-pointer">
-                  Stop
+                  {workflow ? 'Pause workflow' : 'Stop'}
                 </button>
-              ) : (
+              ) : (!workflow || canResume) && (
                 <button onClick={() => api.runCard(selectedCard.id).then(onRefreshCards)} className="px-3 py-1.5 rounded-full bg-white text-[#171717] hover:bg-neutral-200 text-xs font-semibold cursor-pointer">
-                  Run
+                  {workflow ? 'Resume workflow' : 'Run'}
                 </button>
               )}
-              {selectedCard.column !== 'done' && (
+              {!workflow && selectedCard.column !== 'done' && (
                 <button onClick={() => api.updateCard(selectedCard.id, { column: 'done' }).then(onRefreshCards)} className="px-3 py-1.5 rounded-full bg-[#2a2a2a] hover:bg-[#333] text-xs text-emerald-300 font-medium cursor-pointer">
                   Mark Done
                 </button>
               )}
+              {(!workflow || workflow.status === 'passed') && (
               <button onClick={() => { api.deleteCard(selectedCard.id).then(onRefreshCards); onSelectCard(null); }} className="p-2 rounded-xl hover:bg-white/10 text-[#8e8e8e] hover:text-red-300 cursor-pointer" title="Delete">
                 <Trash2 className="w-4 h-4" />
               </button>
+              )}
               <button onClick={() => onSelectCard(null)} className="p-2 rounded-xl hover:bg-white/10 text-[#9b9b9b] hover:text-white cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
           </div>
+          {workflow && (
+            <section className="px-5 py-3 border-b border-white/[0.07] text-sm">
+              <div className="font-semibold text-white">Workflow {workflow.status}{workflow.round > 0 && ' · repair round ' + workflow.round}</div>
+              <p className="mt-1 text-[#c4c4c4]">{workflow.reason}</p>
+              {workflow.recoverySteps?.length > 0 && (
+                <ul className="mt-2 space-y-1 text-xs">
+                  {workflow.recoverySteps.slice(-4).map((step, i) => (
+                    <li key={i} className={step.ok ? 'text-emerald-300' : 'text-amber-300'}>{step.action}</li>
+                  ))}
+                </ul>
+              )}
+              {workflow.researchSources?.length > 0 && (
+                <details className="mt-2 text-xs text-[#c4c4c4]">
+                  <summary className="cursor-pointer">References checked</summary>
+                  {workflow.researchSources.map(url => (
+                    <div key={url} className="mt-1 break-all">{url}</div>
+                  ))}
+                </details>
+              )}
+              {workflow.verification?.details && (
+                <details className="mt-2 text-xs text-[#c4c4c4]">
+                  <summary className="cursor-pointer">Latest verification output</summary>
+                  <pre className="mt-2 max-h-44 overflow-auto whitespace-pre-wrap">{workflow.verification.details}</pre>
+                </details>
+              )}
+            </section>
+          )}
+
+          {selectedCard.mode === 'swarm' && <SwarmAssignments card={selectedCard} cards={cards} filter={chFilter} onFilter={setChFilter} />}
 
           {selectedCard.status === 'failed' && (
             <div className="px-5 py-2.5 border-b border-red-500/20 bg-red-500/10 flex items-start gap-2.5 text-xs text-red-200">
@@ -435,9 +656,16 @@ export default function KanbanView({
             </div>
           )}
 
-          <div className="px-5 py-3 border-b border-white/[0.06] bg-[#1c1c1c] text-xs text-[#c4c4c4] whitespace-pre-wrap max-h-28 overflow-y-auto">
-            {selectedCard.prompt}
-          </div>
+          {selectedCard.mode === 'swarm' ? (
+            <details className="shrink-0 border-b border-white/[0.06] bg-[#1c1c1c] px-5 py-2 text-xs text-zinc-300">
+              <summary className="cursor-pointer">Original request</summary>
+              <p className="mt-2 max-h-24 overflow-y-auto whitespace-pre-wrap">{selectedCard.prompt}</p>
+            </details>
+          ) : (
+            <div className="px-5 py-3 border-b border-white/[0.06] bg-[#1c1c1c] text-xs text-[#c4c4c4] whitespace-pre-wrap max-h-28 overflow-y-auto">
+              {selectedCard.prompt}
+            </div>
+          )}
 
           {/* Sub-Agent Filter Pills */}
           <div className="px-5 py-2.5 border-b border-white/[0.06] flex items-center gap-1.5 flex-wrap">
@@ -445,6 +673,7 @@ export default function KanbanView({
             {['ALL', 'MAIN', 'DELL', 'LAPTOP', 'VERIFY', 'VISION'].map((ch) => (
               <button
                 key={ch}
+                aria-pressed={chFilter === ch}
                 onClick={() => setChFilter(ch)}
                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition cursor-pointer ${
                   chFilter === ch ? 'bg-white text-[#171717]' : 'bg-[#262626] text-[#9b9b9b] hover:text-white'
@@ -462,9 +691,9 @@ export default function KanbanView({
               const el = logBoxRef.current;
               if (el) logPinnedRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 56;
             }}
-            className="flex-1 overflow-y-auto p-4 bg-[#111111] font-mono text-[12px] leading-relaxed space-y-1"
+            className="min-h-0 flex-1 overflow-y-auto p-4 bg-[#111111] font-mono text-[12px] leading-relaxed space-y-1"
           >
-            {(selectedCard.logs || []).filter((l) => chFilter === 'ALL' || l.ch === chFilter).map((l, idx) => {
+            {selectedLogs.filter((l) => chFilter === 'ALL' || l.ch === chFilter).map((l, idx) => {
               const isThink = /^\s*\[think\]/i.test(l.text || '');
               const isTool = /^\s*->\s/.test(l.text || '');
               const isResult = /^\s*<=\s/.test(l.text || '');
@@ -483,15 +712,15 @@ export default function KanbanView({
                 </div>
               );
             })}
-            {(!selectedCard.logs || selectedCard.logs.length === 0) && (
+            {selectedLogs.length === 0 && (
               <div className="text-[#676767] text-center py-10">No execution logs yet. Click Run to dispatch this card.</div>
             )}
           </div>
 
           {/* Captured Screenshots */}
-          {selectedCard.screenshots?.length > 0 && (
+          {selectedScreenshots.length > 0 && (
             <div className="p-4 border-t border-white/[0.07] bg-[#171717] flex items-center gap-3 overflow-x-auto">
-              {selectedCard.screenshots.map((sp) => (
+              {selectedScreenshots.map((sp) => (
                 <div key={sp} className="relative group shrink-0">
                   <img
                     src={`/api/image?path=${encodeURIComponent(sp)}`}

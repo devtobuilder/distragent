@@ -2,10 +2,19 @@ import React, { useState, useEffect } from 'react';
 import {
   FolderGit2, RotateCcw, ShieldCheck, Globe, LogOut, RefreshCw,
   BookOpen, Wrench, Plus, X, CheckCircle2, Sparkles,
+  Play, Square, Copy, Check, ExternalLink, Loader2, AlertCircle,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 
-export default function WorkspaceView({ cwd, onChangeCwd, authInfo, onRefreshAuth, onLogout }) {
+export default function WorkspaceView({
+  cwd,
+  onChangeCwd,
+  authInfo,
+  tunnelStatus,
+  onTunnelStatusChange,
+  onRefreshAuth,
+  onLogout,
+}) {
   const [files, setFiles] = useState([]);
   const [snaps, setSnaps] = useState([]);
   const [skills, setSkills] = useState([]);
@@ -19,6 +28,57 @@ export default function WorkspaceView({ cwd, onChangeCwd, authInfo, onRefreshAut
   const [username, setUsername] = useState(authInfo?.username || 'admin');
   const [password, setPassword] = useState('');
   const [msg, setMsg] = useState('');
+  const [tunnelMode, setTunnelMode] = useState(tunnelStatus?.mode || 'quick');
+  const [cfToken, setCfToken] = useState('');
+  const [cfHost, setCfHost] = useState(tunnelStatus?.customHostname || '');
+  const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [tunnelErr, setTunnelErr] = useState('');
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [showTunnelLogs, setShowTunnelLogs] = useState(false);
+
+  useEffect(() => {
+    if (tunnelStatus?.customHostname && !cfHost) setCfHost(tunnelStatus.customHostname);
+  }, [tunnelStatus?.customHostname]);
+
+  async function handleStartTunnel() {
+    setTunnelErr('');
+    setTunnelBusy(true);
+    try {
+      const r = await api.startTunnel({
+        mode: tunnelMode,
+        token: tunnelMode === 'named' ? cfToken.trim() : '',
+        customHostname: tunnelMode === 'named' ? cfHost.trim() : '',
+        saveToken: true,
+      });
+      if (r?.tunnel) onTunnelStatusChange?.(r.tunnel);
+      if (cfToken) setCfToken('');
+    } catch (err) {
+      setTunnelErr(err.message || 'Could not start Cloudflare Tunnel');
+    } finally {
+      setTunnelBusy(false);
+    }
+  }
+
+  async function handleStopTunnel() {
+    setTunnelErr('');
+    setTunnelBusy(true);
+    try {
+      const r = await api.stopTunnel();
+      if (r?.tunnel) onTunnelStatusChange?.(r.tunnel);
+    } catch (err) {
+      setTunnelErr(err.message || 'Could not stop Cloudflare Tunnel');
+    } finally {
+      setTunnelBusy(false);
+    }
+  }
+
+  function handleCopyTunnelUrl() {
+    const u = tunnelStatus?.url || tunnelStatus?.customHostname;
+    if (!u) return;
+    navigator.clipboard.writeText(u);
+    setCopiedUrl(true);
+    setTimeout(() => setCopiedUrl(false), 1800);
+  }
 
   async function loadAll() {
     try {
@@ -222,19 +282,182 @@ export default function WorkspaceView({ cwd, onChangeCwd, authInfo, onRefreshAut
             </div>
           </form>
 
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <Globe className="w-4 h-4 text-sky-400" /> Mobile &amp; Cloudflare HTTPS Access
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Globe className="w-4 h-4 text-sky-400" /> Cloudflare HTTPS Tunnel
+              </div>
+              <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold flex items-center gap-1.5 ${
+                tunnelStatus?.running
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : tunnelStatus?.status === 'starting' || tunnelStatus?.status === 'stopping'
+                  ? 'bg-amber-500/15 text-amber-300'
+                  : 'bg-white/[0.06] text-[#8e8e8e]'
+              }`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${
+                  tunnelStatus?.running
+                    ? 'bg-emerald-400 animate-pulse'
+                    : tunnelStatus?.status === 'starting' || tunnelStatus?.status === 'stopping'
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-zinc-500'
+                }`} />
+                {tunnelStatus?.running
+                  ? 'LIVE · HTTPS'
+                  : tunnelStatus?.status === 'starting'
+                  ? 'STARTING…'
+                  : tunnelStatus?.status === 'stopping'
+                  ? 'STOPPING…'
+                  : 'STOPPED'}
+              </span>
             </div>
+
             <p className="text-xs text-[#8e8e8e] leading-relaxed">
-              Run <code className="px-1.5 py-0.5 rounded bg-white/[0.08] text-white">Start-Remote-Tunnel.cmd</code> to open Distragent on your phone over encrypted HTTPS — add it to your Home Screen for a full-screen mobile app experience.
+              Start or stop a Cloudflare Tunnel right here to log into Distragent securely from your phone or any browser over HTTPS.
             </p>
-            <div className="rounded-xl bg-[#212121] border border-white/[0.06] p-3 font-mono text-[11px] text-[#c4c4c4] space-y-1 overflow-x-auto">
-              <div># Instant public HTTPS URL (free):</div>
-              <div className="text-white">cloudflared tunnel --url http://127.0.0.1:18000</div>
-              <div className="pt-1 text-[#8e8e8e]"># Or permanent custom domain:</div>
-              <div className="text-white">Start-Remote-Tunnel.cmd &lt;YOUR_CF_TOKEN&gt;</div>
+
+            {/* Mode Toggle: Instant Quick Tunnel vs Named Cloudflare Domain */}
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                disabled={tunnelStatus?.running || tunnelBusy}
+                onClick={() => setTunnelMode('quick')}
+                className={`flex-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium border transition cursor-pointer disabled:opacity-50 ${
+                  tunnelMode === 'quick'
+                    ? 'bg-sky-500/15 border-sky-400/40 text-sky-200'
+                    : 'bg-[#212121] border-white/[0.07] text-[#9b9b9b] hover:text-white'
+                }`}
+              >
+                Instant Free HTTPS
+              </button>
+              <button
+                type="button"
+                disabled={tunnelStatus?.running || tunnelBusy}
+                onClick={() => setTunnelMode('named')}
+                className={`flex-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium border transition cursor-pointer disabled:opacity-50 ${
+                  tunnelMode === 'named'
+                    ? 'bg-sky-500/15 border-sky-400/40 text-sky-200'
+                    : 'bg-[#212121] border-white/[0.07] text-[#9b9b9b] hover:text-white'
+                }`}
+              >
+                Custom Domain (Token)
+              </button>
             </div>
+
+            {tunnelMode === 'named' && !tunnelStatus?.running && (
+              <div className="space-y-2">
+                <input
+                  type="password"
+                  value={cfToken}
+                  onChange={(e) => setCfToken(e.target.value)}
+                  placeholder={tunnelStatus?.hasSavedToken ? 'Saved Cloudflare token on file (leave blank to reuse)' : 'Cloudflare Tunnel Token (eyJ…)'}
+                  className="w-full rounded-xl bg-[#262626] border border-white/[0.08] px-3 py-1.5 text-xs text-white"
+                />
+                <input
+                  value={cfHost}
+                  onChange={(e) => setCfHost(e.target.value)}
+                  placeholder="Optional custom URL (e.g. https://distragent.yourdomain.com)"
+                  className="w-full rounded-xl bg-[#262626] border border-white/[0.08] px-3 py-1.5 text-xs text-white"
+                />
+              </div>
+            )}
+
+            {/* Live Hosted URL Display */}
+            {(tunnelStatus?.url || (tunnelStatus?.running && tunnelStatus?.customHostname)) && (
+              <div className="rounded-xl bg-emerald-950/30 border border-emerald-500/30 p-3 space-y-2">
+                <div className="text-[10.5px] font-semibold uppercase tracking-wide text-emerald-300">
+                  Currently Hosted At
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <a
+                    href={tunnelStatus.url || tunnelStatus.customHostname}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-mono text-xs text-white hover:text-emerald-200 underline truncate"
+                  >
+                    {tunnelStatus.url || tunnelStatus.customHostname}
+                  </a>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleCopyTunnelUrl}
+                      className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] text-white flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedUrl ? <Check className="w-3 h-3 text-emerald-300" /> : <Copy className="w-3 h-3" />}
+                      {copiedUrl ? 'Copied' : 'Copy'}
+                    </button>
+                    <a
+                      href={tunnelStatus.url || tunnelStatus.customHostname}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white"
+                      title="Open in new tab"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!authInfo?.initialized && !tunnelStatus?.running && (
+              <div className="rounded-xl bg-amber-950/35 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-200 flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Set a Remote Login password on the left before starting the Cloudflare Tunnel.</span>
+              </div>
+            )}
+
+            {(tunnelErr || tunnelStatus?.error) && (
+              <div className="rounded-xl bg-red-950/35 border border-red-500/30 px-3 py-2 text-[11px] text-red-200">
+                {tunnelErr || tunnelStatus?.error}
+              </div>
+            )}
+
+            {/* Start / Stop Actions */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                {tunnelStatus?.running || tunnelStatus?.status === 'starting' ? (
+                  <button
+                    type="button"
+                    disabled={tunnelBusy}
+                    onClick={handleStopTunnel}
+                    className="px-4 py-1.5 rounded-full bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  >
+                    {tunnelBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Square className="w-3 h-3 fill-current" />}
+                    Stop Tunnel
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={tunnelBusy || !authInfo?.initialized || tunnelStatus?.cloudflaredInstalled === false}
+                    onClick={handleStartTunnel}
+                    className="px-4 py-1.5 rounded-full bg-sky-500 hover:bg-sky-400 text-[#0b1220] text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    {tunnelBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3 h-3 fill-current" />}
+                    {tunnelBusy ? 'Starting Tunnel…' : 'Start Cloudflare Tunnel'}
+                  </button>
+                )}
+              </div>
+              {(tunnelStatus?.logs?.length || 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowTunnelLogs((v) => !v)}
+                  className="text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                >
+                  {showTunnelLogs ? 'Hide logs' : 'Tunnel logs'}
+                </button>
+              )}
+            </div>
+
+            {showTunnelLogs && (tunnelStatus?.logs?.length || 0) > 0 && (
+              <div className="rounded-xl bg-black/40 border border-white/[0.06] p-2.5 font-mono text-[10.5px] max-h-32 overflow-y-auto space-y-0.5">
+                {tunnelStatus.logs.map((entry, idx) => (
+                  <div key={idx} className={entry.level === 'error' ? 'text-red-300' : entry.level === 'warn' ? 'text-amber-300' : 'text-[#c4c4c4]'}>
+                    <span className="text-[#666] mr-2">{entry.ts}</span>
+                    <span>{entry.text}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 

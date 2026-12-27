@@ -32,5 +32,5 @@ tags: [threejs, webgl, physics, audio, games]
 - Layer 2–3 detuned oscillators (sawtooth + triangle + sub-sine) through a speed-modulated `BiquadFilterNode` (lowpass) for rich engine sound, plus filtered pink/white noise bursts for tire skid and nitro.
 
 ## 5. Serving & Verification on Windows
-- NEVER use `python -m http.server` (serves `.js` as `text/plain` and breaks ES modules). Always use `node serve.cjs <port>`.
+- NEVER use `python -m http.server` (serves `.js` as `text/plain` and breaks ES modules). Always use `node C:\Users\pickl\Distragent\server\engine\Serve-Static.cjs <port>` (or Vite dev/preview).
 - Always call `verify_project` after edits to catch real WebGL/runtime `pageerror` exceptions.

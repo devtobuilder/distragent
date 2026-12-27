@@ -4,6 +4,11 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const {
+  NPM_TOOLS_NODE_MODULES,
+  getExtraToolPaths: getToolManagerPaths,
+  listCustomInstalledTools,
+} = require('./engine/Tool-Manager.cjs');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const BUILTIN_SKILLS_DIR = path.join(ROOT_DIR, 'skills');
@@ -126,31 +131,38 @@ function getToolBinPath(exeName) {
 }
 
 function getExtraToolPaths() {
-  return [
-    TOOLS_DIR,
-    path.dirname(process.execPath),
-    path.join(process.env.APPDATA || '', 'fnm', 'aliases', 'default'),
-    path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'git-2.56.1+1-win32-x64', 'bin'),
-    path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'node-26.15.1-win32-x64'),
-  ].filter(d => d && fs.existsSync(d));
+  return getToolManagerPaths();
 }
 
 function getInstalledToolsStatus() {
   const check = (exe) => !!getToolBinPath(exe);
-  const hasPlaywright = fs.existsSync(path.join(ROOT_DIR, 'node_modules', 'playwright'))
+  const hasPlaywright = fs.existsSync(path.join(NPM_TOOLS_NODE_MODULES, 'playwright-core'))
+    || fs.existsSync(path.join(NPM_TOOLS_NODE_MODULES, '@playwright', 'test'))
+    || fs.existsSync(path.join(ROOT_DIR, 'node_modules', 'playwright'))
+    || fs.existsSync(path.join(ROOT_DIR, 'node_modules', 'playwright-core'))
     || fs.existsSync('C:\\Users\\pickl\\racing-game\\node_modules\\playwright');
-  const hasGit = fs.existsSync(path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'git-2.56.1+1-win32-x64', 'bin', 'git.exe'));
-  return [
+  const hasGit = fs.existsSync(path.join(process.env.LOCALAPPDATA || '', 'hermes', 'tools', 'git-2.56.1+1-win32-x64', 'bin', 'git.exe'))
+    || fs.existsSync('C:\\Program Files\\Git\\cmd\\git.exe');
+  const builtIn = [
+    { id: 'self_installer', name: 'Self-Service Tool Installer', category: 'Autonomy', installed: true, desc: 'check_tools, install_tool (npm/winget/pip/url/browser), save_skill' },
     { id: 'ripgrep', name: 'ripgrep (rg)', category: 'Search', installed: check('rg.exe'), desc: 'Ultra-fast .gitignore-aware regex code search' },
     { id: 'fd', name: 'fd', category: 'Files', installed: check('fd.exe'), desc: 'Fast recursive project file discovery' },
     { id: 'ruff', name: 'ruff', category: 'Python', installed: check('ruff.exe'), desc: 'Sub-50ms Python linter & formatter' },
     { id: 'git', name: 'git + diff/undo', category: 'VCS', installed: hasGit, desc: 'git_status, git_diff, worktrees & .wb-snapshots checkpoints' },
     { id: 'playwright', name: 'Playwright Browser', category: 'Browser', installed: hasPlaywright, desc: 'Live browser_open/snapshot/act/screenshot in Chat & workers' },
-    { id: 'verify_project', name: 'verify_project', category: 'QA', installed: true, desc: 'Auto syntax + Playwright runtime verification with deduped traces' },
+    { id: 'verify_project', name: 'verify_project', category: 'QA', installed: true, desc: 'Auto syntax + npm verify/test + Playwright runtime verification' },
     { id: 'web_fetch', name: 'web_search + web_fetch', category: 'Web', installed: true, desc: 'Live web search + clean Markdown documentation reader' },
     { id: 'vision', name: 'Laptop VLM Vision', category: 'Vision', installed: true, desc: 'Local Qwen3.5-4B mmproj visual UI & 3D screenshot QA' },
     { id: 'syndicate', name: '3-GPU Syndicate + Auto-Heal', category: 'Cluster', installed: true, desc: 'Parallel delegate_node / dispatch_swarm with automatic retry & failover' },
   ];
+  const seen = new Set(builtIn.map(t => t.id.toLowerCase()));
+  for (const custom of listCustomInstalledTools()) {
+    if (!seen.has(String(custom.id).toLowerCase())) {
+      seen.add(String(custom.id).toLowerCase());
+      builtIn.push(custom);
+    }
+  }
+  return builtIn;
 }
 
 const SKILL_TOOL_SCHEMAS = [

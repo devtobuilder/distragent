@@ -6,22 +6,31 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { NPM_TOOLS_NODE_MODULES, detectSystemBrowsers } = require('./Tool-Manager.cjs');
 
 const SCREENSHOT_DIR = path.resolve(__dirname, '..', 'work', 'screenshots');
+const DISTRAGENT_ROOT = path.resolve(__dirname, '..', '..');
 
 function loadPlaywright(cwd) {
   const candidates = [
     path.join(cwd || '', 'node_modules', '@playwright', 'test'),
     path.join(cwd || '', 'node_modules', 'playwright-core'),
+    path.join(cwd || '', 'node_modules', 'playwright'),
+    path.join(NPM_TOOLS_NODE_MODULES, '@playwright', 'test'),
+    path.join(NPM_TOOLS_NODE_MODULES, 'playwright-core'),
+    path.join(NPM_TOOLS_NODE_MODULES, 'playwright'),
+    path.join(DISTRAGENT_ROOT, 'node_modules', 'playwright-core'),
+    path.join(DISTRAGENT_ROOT, 'node_modules', '@playwright', 'test'),
     'C:\\Users\\pickl\\racing-game\\node_modules\\@playwright\\test',
     'C:\\Users\\pickl\\racing-game\\node_modules\\playwright-core',
     'playwright',
+    'playwright-core',
     '@playwright/test',
   ];
   for (const c of candidates) {
     try { return require(c); } catch {}
   }
-  throw new Error('Playwright not found. Install playwright-core or ensure C:\\Users\\pickl\\racing-game\\node_modules exists.');
+  throw new Error('Playwright not found. Call install_tool({ source: "npm_global", packages: ["playwright-core"] }) to install it automatically.');
 }
 
 // Pure-Node PNG pixel summary (for instant black-screen / blank-page sanity checks)
@@ -115,23 +124,36 @@ class BrowserSession {
     const launchOpts = {
       headless: !headed,
       args: [
+        '--use-gl=angle',
         '--use-angle=swiftshader',
+        '--enable-webgl',
         '--enable-unsafe-swiftshader',
         '--ignore-gpu-blocklist',
         '--no-sandbox',
         '--autoplay-policy=no-user-gesture-required',
       ],
     };
-    const edgePath = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+    const systemBrowsers = detectSystemBrowsers();
+    let launched = false;
+    let lastErr = null;
     try {
       this.browser = await chromium.launch(launchOpts);
+      launched = true;
     } catch (e) {
-      if (fs.existsSync(edgePath)) {
-        this.browser = await chromium.launch({ ...launchOpts, executablePath: edgePath });
-      } else {
-        throw e;
+      lastErr = e;
+    }
+    if (!launched) {
+      for (const b of systemBrowsers) {
+        try {
+          this.browser = await chromium.launch({ ...launchOpts, executablePath: b.path });
+          launched = true;
+          break;
+        } catch (e) {
+          lastErr = e;
+        }
       }
     }
+    if (!launched) throw lastErr || new Error('Failed to launch Chromium/Chrome/Edge.');
     this.headed = !!headed;
     this.context = await this.browser.newContext({ viewport: { width: 1280, height: 720 } });
     this.page = await this.context.newPage();
@@ -247,11 +269,12 @@ class BrowserSession {
     return String(result ?? 'undefined').slice(0, 4000);
   }
 
-  async screenshot({ path: outPath, fullPage }) {
+  async screenshot({ path: outPath, filename, fullPage }) {
     if (!this.page || this.page.isClosed()) return 'ERROR: No browser page open.';
     fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
-    const file = outPath
-      ? (path.isAbsolute(outPath) ? outPath : path.resolve(this.cwd, outPath))
+    const reqPath = outPath || filename;
+    const file = reqPath
+      ? (path.isAbsolute(reqPath) ? reqPath : path.resolve(this.cwd, reqPath))
       : path.join(SCREENSHOT_DIR, `shot_${Date.now()}.png`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const buf = await this.page.screenshot({ path: file, fullPage: !!fullPage });

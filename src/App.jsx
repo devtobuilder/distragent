@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Menu, Sparkles, SlidersHorizontal } from 'lucide-react';
+import { Menu, Sparkles, SlidersHorizontal, ShieldAlert, Loader2, AlertCircle, X, Cpu } from 'lucide-react';
 import { api } from './lib/api.js';
+import { hydrateSwarm, recordSwarmWorker } from './lib/swarmWorkers.js';
 import LoginScreen from './components/LoginScreen.jsx';
 import Sidebar from './components/Sidebar.jsx';
 import ChatView from './components/ChatView.jsx';
@@ -14,6 +15,14 @@ function makeEmptyChat(projectId = null) {
   return { id: 'chat_' + Date.now().toString(36), projectId, title: 'New Chat', messages: [], updatedAt: new Date().toISOString() };
 }
 
+function normalizeManagerStatus(data) {
+  if (!data || typeof data !== 'object') return null;
+  if (data.status && typeof data.status === 'object' && data.status.providers) return data.status;
+  if (data.cloudManager && typeof data.cloudManager === 'object') return data.cloudManager;
+  if (data.manager && typeof data.manager === 'object' && data.manager.providers) return data.manager;
+  return data;
+}
+
 export default function App() {
   const [authInfo, setAuthInfo] = useState(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -24,11 +33,16 @@ export default function App() {
   const [cwd, setCwd] = useState('C:\\Users\\pickl\\racing-game');
   const [agents, setAgents] = useState([]);
   const [cards, setCards] = useState([]);
+  const [plans, setPlans] = useState([]);
   const [selectedCardId, setSelectedCardId] = useState(null);
   const [chats, setChats] = useState([]);
   const [activeChatId, setActiveChatId] = useState(null);
   const [voiceStatus, setVoiceStatus] = useState({ sttReady: false, ttsReady: false, voices: [] });
   const [personalization, setPersonalization] = useState({ enabled: true, preset: 'balanced', voiceId: 'af_heart', speechSpeed: 1.0 });
+  const [cloudManager, setCloudManager] = useState(null);
+  const [clusterStatus, setClusterStatus] = useState(null);
+  const [tunnelStatus, setTunnelStatus] = useState(null);
+  const [clusterBannerDismissed, setClusterBannerDismissed] = useState(false);
   const [personaOpen, setPersonaOpen] = useState(false);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0] || null;
@@ -67,8 +81,140 @@ export default function App() {
   const refreshCards = useCallback(async () => {
     try {
       const d = await api.getCards();
-      setCards(d.cards || []);
+      setCards(current => (d.cards || []).map(card => hydrateSwarm(card, current.find(existing => existing.id === card.id))));
     } catch {}
+  }, []);
+
+  const refreshPlans = useCallback(async () => {
+    try {
+      const d = await api.getPlans();
+      setPlans(d.plans || []);
+    } catch {}
+  }, []);
+
+  const refreshCloudManager = useCallback(async (refresh = false) => {
+    try {
+      const d = await api.getManagerStatus(refresh);
+      const norm = normalizeManagerStatus(d);
+      if (norm) setCloudManager(norm);
+      return norm;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const refreshClusterStatus = useCallback(async (refresh = false) => {
+    try {
+      const d = await api.getClusterStatus(refresh);
+      if (d?.cluster) setClusterStatus(d.cluster);
+      return d?.cluster || null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const handleRefreshAllNodes = useCallback(async () => {
+    await Promise.all([refreshAgents(), refreshClusterStatus(true)]);
+  }, [refreshAgents, refreshClusterStatus]);
+
+  const handleReconnectNode = useCallback(async (nodeId) => {
+    setClusterBannerDismissed(false);
+    try {
+      const d = await api.reconnectClusterNode(nodeId);
+      if (d?.cluster) setClusterStatus(d.cluster);
+      setTimeout(() => { refreshAgents(); }, 1500);
+      return d;
+    } catch (err) {
+      setClusterStatus((prev) => ({
+        ...(prev || {}),
+        switching: false,
+        phase: 'error',
+        error: err.message || `Failed to reconnect ${nodeId}`,
+        message: err.message || `Failed to reconnect ${nodeId}`,
+      }));
+      return null;
+    }
+  }, [refreshAgents]);
+
+  const handleSwitchCluster = useCallback(async (mode, opts = {}) => {
+    setClusterBannerDismissed(false);
+    try {
+      const d = await api.switchClusterMode(mode, opts);
+      if (d?.cluster) setClusterStatus(d.cluster);
+      return d;
+    } catch (err) {
+      setClusterStatus((prev) => ({
+        ...(prev || {}),
+        switching: false,
+        phase: 'error',
+        error: err.message || 'Failed to switch cluster mode',
+        message: err.message || 'Failed to switch cluster mode',
+      }));
+      return null;
+    }
+  }, []);
+
+  const handleOptimizeClusterNetwork = useCallback(async (sudoPassword = '') => {
+    setClusterBannerDismissed(false);
+    try {
+      const d = await api.optimizeClusterNetwork(sudoPassword);
+      if (d?.cluster) setClusterStatus(d.cluster);
+      return d;
+    } catch (err) {
+      setClusterStatus((prev) => ({
+        ...(prev || {}),
+        phase: 'error',
+        error: err.message || 'Network optimization failed',
+        message: err.message || 'Network optimization failed',
+      }));
+      return null;
+    }
+  }, []);
+
+  const handleDownloadPoolModel = useCallback(async (modelId) => {
+    try {
+      const d = await api.downloadPoolModel(modelId);
+      if (d?.cluster) setClusterStatus(d.cluster);
+      return d;
+    } catch (err) {
+      setClusterStatus((prev) => ({
+        ...(prev || {}),
+        error: err.message || 'Model download failed',
+      }));
+      return null;
+    }
+  }, []);
+
+  const handleBenchmarkCluster = useCallback(async () => {
+    try {
+      const d = await api.benchmarkCluster();
+      if (d?.cluster) setClusterStatus(d.cluster);
+      refreshAgents();
+      return d;
+    } catch (err) {
+      setClusterStatus((prev) => ({
+        ...(prev || {}),
+        error: err.message || 'Benchmark failed',
+      }));
+      return null;
+    }
+  }, [refreshAgents]);
+
+  const handleUpdateCloudManager = useCallback(async (patch) => {
+    setCloudManager((prev) => {
+      const base = prev || { mode: 'on_stuck', manager: 'gemini-neon', effort: 'medium', totalCalls: 0, providers: {} };
+      const nextManager = patch.manager || base.manager;
+      const managerLabel = nextManager === 'astra-6.3' ? 'Astra 6.3' : 'Gemini Neon';
+      return { ...base, ...patch, managerLabel };
+    });
+    try {
+      const d = await api.updateManagerConfig(patch);
+      const norm = normalizeManagerStatus(d);
+      if (norm) setCloudManager(norm);
+      return norm;
+    } catch {
+      return null;
+    }
   }, []);
 
   const loadChats = useCallback(async () => {
@@ -104,33 +250,87 @@ export default function App() {
     loadProjects();
     refreshAgents();
     refreshCards();
+    refreshPlans();
     loadChats();
     api.getVoiceStatus().then(setVoiceStatus).catch(() => {});
     api.getPersonalization().then((d) => { if (d.personalization) setPersonalization(d.personalization); }).catch(() => {});
+    refreshCloudManager(false);
+    refreshClusterStatus();
+    api.getTunnelStatus().then((d) => { if (d?.tunnel) setTunnelStatus(d.tunnel); }).catch(() => {});
     const timer = setInterval(refreshAgents, 2500);
+    const cardsFallbackTimer = setInterval(refreshCards, 5000);
 
     const ev = new EventSource('/api/events');
+    let initialBuildVersion = null;
+    ev.addEventListener('hello', (e) => {
+      try {
+        const d = JSON.parse(e.data || '{}');
+        if (d.buildVersion) {
+          if (initialBuildVersion === null) initialBuildVersion = d.buildVersion;
+          else if (initialBuildVersion !== d.buildVersion) {
+            window.location.reload();
+            return;
+          }
+        }
+      } catch {}
+      refreshCards();
+      refreshPlans();
+    });
+    ev.onerror = () => { refreshCards(); refreshPlans(); };
+    ev.addEventListener('cloud_manager', (e) => {
+      try {
+        const norm = normalizeManagerStatus(JSON.parse(e.data));
+        if (norm) setCloudManager(norm);
+      } catch {}
+    });
+    ev.addEventListener('cluster_status', (e) => {
+      try {
+        const next = JSON.parse(e.data);
+        setClusterStatus(next);
+        if (next.switching || next.phase === 'awaiting_uac') setClusterBannerDismissed(false);
+        if (next.phase === 'ready') refreshAgents();
+      } catch {}
+    });
+    ev.addEventListener('tunnel_status', (e) => {
+      try {
+        setTunnelStatus(JSON.parse(e.data));
+      } catch {}
+    });
     ev.addEventListener('card', (e) => {
       const card = JSON.parse(e.data);
       setCards((prev) => {
         const idx = prev.findIndex((c) => c.id === card.id);
-        if (idx >= 0) { const copy = [...prev]; copy[idx] = card; return copy; }
-        return [card, ...prev];
+        if (idx >= 0) { const copy = [...prev]; copy[idx] = hydrateSwarm(card, prev[idx]); return copy; }
+        return [hydrateSwarm(card), ...prev];
       });
     });
     ev.addEventListener('card_deleted', (e) => {
       const { id } = JSON.parse(e.data);
       setCards((prev) => prev.filter((c) => c.id !== id));
     });
+    ev.addEventListener('plan', (e) => {
+      const plan = JSON.parse(e.data);
+      setPlans((prev) => {
+        const idx = prev.findIndex((p) => p.id === plan.id);
+        if (idx >= 0) { const copy = [...prev]; copy[idx] = plan; return copy; }
+        return [plan, ...prev];
+      });
+    });
+    ev.addEventListener('plan_deleted', (e) => {
+      const { id } = JSON.parse(e.data);
+      setPlans((prev) => prev.filter((p) => p.id !== id));
+    });
     ev.addEventListener('log', (e) => {
       const { cardId, entry, screenshots } = JSON.parse(e.data);
       setCards((prev) => prev.map((c) => {
         if (c.id !== cardId) return c;
-        return { ...c, logs: [...(c.logs || []), entry], screenshots: screenshots || c.screenshots };
+        const next = { ...c, logs: [...(c.logs || []).slice(-599), entry], screenshots: screenshots || c.screenshots };
+        if (c.mode === 'swarm') next.swarmProgress = recordSwarmWorker(c.swarmProgress || {}, entry);
+        return next;
       }));
     });
-    return () => { clearInterval(timer); ev.close(); };
-  }, [authInfo?.authenticated, loadProjects, refreshAgents, refreshCards, loadChats]);
+    return () => { clearInterval(timer); clearInterval(cardsFallbackTimer); ev.close(); };
+  }, [authInfo?.authenticated, loadProjects, refreshAgents, refreshCards, refreshPlans, refreshCloudManager, refreshClusterStatus, loadChats]);
 
   if (!authInfo) {
     return <div className="h-screen bg-[#212121] flex items-center justify-center text-sm text-[#8e8e8e]">Connecting to Distragent…</div>;
@@ -141,7 +341,12 @@ export default function App() {
   }
 
   const activeChat = chats.find((c) => c.id === activeChatId) || makeEmptyChat(activeProject?.id || null);
-  const runningCount = cards.filter((c) => c.status === 'running').length;
+  const runningCount = cards.filter((c) =>
+    !c.lane && (
+      c.status === 'running' ||
+      (c.workflow && ['collecting', 'queued', 'running', 'verifying', 'waiting'].includes(c.workflow.status))
+    )
+  ).length;
 
   function handleSelectProject(proj) {
     if (!proj) return;
@@ -265,12 +470,71 @@ export default function App() {
         onSelectChat={(id) => { setActiveChatId(id); setMobileNavOpen(false); }}
         onDeleteChat={handleDeleteChat}
         agents={agents}
+        clusterStatus={clusterStatus}
+        tunnelStatus={tunnelStatus}
+        onSwitchCluster={handleSwitchCluster}
         runningCount={runningCount}
         onOpenSecurity={() => { setActiveView('workspace'); setMobileNavOpen(false); }}
         onOpenPersonalization={() => { setPersonaOpen(true); setMobileNavOpen(false); }}
       />
 
       <main className="flex-1 min-w-0 h-full overflow-hidden flex flex-col">
+        {clusterStatus && !clusterBannerDismissed && (clusterStatus.switching || clusterStatus.phase === 'awaiting_uac' || clusterStatus.phase === 'error') && (
+          <div className={`px-4 py-2.5 border-b shrink-0 flex items-center justify-between gap-3 ${
+            clusterStatus.phase === 'error'
+              ? 'bg-red-950/50 border-red-500/30 text-red-200'
+              : clusterStatus.phase === 'awaiting_uac'
+              ? 'bg-amber-950/60 border-amber-500/35 text-amber-100'
+              : 'bg-[#1a1f2e] border-sky-500/25 text-sky-100'
+          }`}>
+            <div className="flex items-center gap-3 min-w-0 flex-1">
+              {clusterStatus.phase === 'awaiting_uac' ? (
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 animate-pulse" />
+              ) : clusterStatus.phase === 'error' ? (
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+              ) : (
+                <Loader2 className="w-4 h-4 text-sky-400 shrink-0 animate-spin" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 text-xs font-medium">
+                  <span className="truncate">{clusterStatus.message || 'Switching GPU cluster…'}</span>
+                  {clusterStatus.switching && (
+                    <span className="tabular-nums text-[11px] opacity-80 shrink-0">{clusterStatus.progress || 0}%</span>
+                  )}
+                </div>
+                {clusterStatus.switching && (
+                  <div className="mt-1.5 h-1.5 w-full max-w-md rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${
+                        clusterStatus.phase === 'awaiting_uac' ? 'bg-amber-400' : 'bg-sky-400'
+                      }`}
+                      style={{ width: `${Math.max(4, clusterStatus.progress || 0)}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {activeView !== 'agents' && (
+                <button
+                  onClick={() => setActiveView('agents')}
+                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-medium flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Cpu className="w-3 h-3" /> Details
+                </button>
+              )}
+              {!clusterStatus.switching && (
+                <button
+                  onClick={() => setClusterBannerDismissed(true)}
+                  className="p-1 rounded-lg hover:bg-white/10 transition cursor-pointer"
+                  aria-label="Dismiss cluster status"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         {activeView !== 'chat' && (
           <div className="md:hidden h-13 px-3 border-b border-white/[0.07] bg-[#171717] flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -300,23 +564,30 @@ export default function App() {
         )}
 
         <div className="flex-1 min-h-0 overflow-hidden">
-          {activeView === 'chat' && (
+          <div className={activeView === 'chat' ? 'h-full' : 'hidden'}>
             <ChatView
               chat={activeChat}
               activeProject={activeProject}
+              cwd={cwd}
               personalization={personalization}
+              cloudManager={cloudManager}
+              onUpdateCloudManager={handleUpdateCloudManager}
+              onRefreshCloudManager={refreshCloudManager}
               voiceStatus={voiceStatus}
               onSavePersonalization={handleSavePersonalization}
               onOpenPersonalization={() => setPersonaOpen(true)}
               onOpenMobileMenu={() => setMobileNavOpen(true)}
               onUpdateChat={handleUpdateChat}
               agents={agents}
+              clusterStatus={clusterStatus}
               cards={cards}
+              plans={plans}
               onRefreshCards={refreshCards}
+              onRefreshPlans={refreshPlans}
               onCreateKanbanAndRun={handleCreateKanbanAndRun}
               onOpenKanbanCard={(id) => { setSelectedCardId(id); setActiveView('kanban'); }}
             />
-          )}
+          </div>
           {activeView === 'kanban' && (
             <KanbanView
               cards={cards}
@@ -332,6 +603,13 @@ export default function App() {
             <AgentsView
               agents={agents}
               cards={cards}
+              clusterStatus={clusterStatus}
+              onRefreshNodes={handleRefreshAllNodes}
+              onReconnectNode={handleReconnectNode}
+              onSwitchCluster={handleSwitchCluster}
+              onDownloadModel={handleDownloadPoolModel}
+              onBenchmarkCluster={handleBenchmarkCluster}
+              onOptimizeNetwork={handleOptimizeClusterNetwork}
               onSelectCard={(id) => { setSelectedCardId(id); setActiveView('kanban'); }}
             />
           )}
@@ -343,6 +621,8 @@ export default function App() {
               cwd={cwd}
               onChangeCwd={setCwd}
               authInfo={authInfo}
+              tunnelStatus={tunnelStatus}
+              onTunnelStatusChange={setTunnelStatus}
               onRefreshAuth={loadAuth}
               onLogout={handleLogout}
             />
@@ -354,6 +634,9 @@ export default function App() {
         open={personaOpen}
         onClose={() => setPersonaOpen(false)}
         settings={personalization}
+        cloudManager={cloudManager}
+        onUpdateCloudManager={handleUpdateCloudManager}
+        onRefreshCloudManager={refreshCloudManager}
         voices={voiceStatus?.voices || []}
         voiceStatus={voiceStatus}
         onSave={handleSavePersonalization}
