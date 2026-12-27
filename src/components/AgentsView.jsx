@@ -186,6 +186,7 @@ export default function AgentsView({
                 Switch GPU modes directly inside Distragent. If an existing GPU server needs Administrator permission to stop, Windows will prompt you once automatically.
               </p>
             </div>
+            <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={handleRunBenchmark}
               disabled={benchBusy || clusterStatus?.switching}
@@ -194,18 +195,28 @@ export default function AgentsView({
               {benchBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" /> : <Gauge className="w-3.5 h-3.5 text-sky-400" />}
               {benchBusy ? 'Measuring…' : 'Check VRAM & Speed'}
             </button>
+            {poolOnline && (poolMode === 'pool2' || poolMode === 'pool3') && onSwitchCluster && (
+              <button
+                type="button"
+                onClick={() => onSwitchCluster(poolMode, { action: 'reload', profile: poolProfile, modelId: loadedModelId })}
+                className="flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#242424] px-3 py-1.5 text-xs text-[#e5e5e5] hover:bg-[#2d2d2d]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Reload Pool
+              </button>
+            )}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
             {CLUSTER_MODES.map((m) => {
               const isCurrent = clusterStatus?.activeMode === m.id && !clusterStatus?.switching;
               const isTarget = clusterStatus?.switching && clusterStatus?.targetMode === m.id;
-              const reloadModelId = isCurrent && m.id !== 'daily' ? loadedModelId : undefined;
               return (
                 <button
                   key={m.id}
-                  onClick={() => onSwitchCluster && onSwitchCluster(m.id, { profile: poolProfile, modelId: reloadModelId })}
-                  disabled={clusterStatus?.switching}
+                  onClick={() => onSwitchCluster && onSwitchCluster(m.id, { profile: poolProfile })}
+                  disabled={clusterStatus?.switching || isCurrent}
                   className={`text-left p-3.5 rounded-xl border transition cursor-pointer disabled:cursor-not-allowed ${
                     isTarget
                       ? 'bg-sky-500/15 border-sky-400/50'
@@ -232,7 +243,7 @@ export default function AgentsView({
                     )}
                     {isCurrent && (
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9.5px] font-semibold">
-                        Active · Reload
+                        Active
                       </span>
                     )}
                   </div>
@@ -340,8 +351,7 @@ export default function AgentsView({
                   const canSwitch = mdl.installed && !isSelected && !clusterStatus.switching && onSwitchCluster;
                   const changeModel = () => {
                     const mode = mdl.minPool === 'pool3' || poolMode === 'pool3' ? 'pool3' : 'pool2';
-                    if (!window.confirm(`Load ${mdl.label} in the ${mode === 'pool3' ? 'three' : 'two'}-GPU pool? This restarts the pool.`)) return;
-                    onSwitchCluster(mode, { profile: poolProfile, modelId: mdl.id });
+                    onSwitchCluster(mode, { profile: poolProfile, modelId: mdl.id, modelLabel: mdl.label });
                   };
                   const ModelRow = canSwitch ? 'button' : 'div';
                   return (

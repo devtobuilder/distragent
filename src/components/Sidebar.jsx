@@ -343,8 +343,8 @@ export default function Sidebar({
           <div className="flex gap-1.5">
             <button
               onClick={() => onSwitchCluster('pool2')}
-              disabled={clusterStatus?.switching}
-              title="Start or reload 2-GPU 27B Pool (Main + Dell Ethernet, Laptop Vision stays active)"
+              disabled={clusterStatus?.switching || clusterStatus?.activeMode === 'pool2'}
+              title="Switch to the 2-GPU pool and keep Laptop Vision available"
               className={`flex-1 px-2 py-1 rounded-lg text-[10.5px] font-medium border transition cursor-pointer disabled:opacity-50 ${
                 clusterStatus?.activeMode === 'pool2'
                   ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
@@ -355,7 +355,7 @@ export default function Sidebar({
             </button>
             <button
               onClick={() => onSwitchCluster('daily')}
-              disabled={clusterStatus?.switching}
+              disabled={clusterStatus?.switching || clusterStatus?.activeMode === 'daily'}
               title="Switch to 3 separate daily GPU models"
               className={`flex-1 px-2 py-1 rounded-lg text-[10.5px] font-medium border transition cursor-pointer disabled:opacity-50 ${
                 clusterStatus?.activeMode === 'daily'

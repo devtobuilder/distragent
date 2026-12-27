@@ -136,6 +136,19 @@ export default function App() {
     }
   }, [refreshAgents]);
 
+  const [clusterConfirmation, setClusterConfirmation] = useState(null);
+  const clusterDialogRef = React.useRef(null);
+
+  useEffect(() => {
+    const dialog = clusterDialogRef.current;
+    if (clusterConfirmation && dialog && !dialog.open) dialog.showModal();
+  }, [clusterConfirmation]);
+
+  function requestClusterSwitch(mode, { action = 'switch', modelLabel, ...opts } = {}) {
+    if (clusterStatus?.switching) return;
+    setClusterConfirmation({ mode, action, modelLabel, opts });
+  }
+
   const handleSwitchCluster = useCallback(async (mode, opts = {}) => {
     setClusterBannerDismissed(false);
     try {
@@ -472,7 +485,7 @@ export default function App() {
         agents={agents}
         clusterStatus={clusterStatus}
         tunnelStatus={tunnelStatus}
-        onSwitchCluster={handleSwitchCluster}
+        onSwitchCluster={requestClusterSwitch}
         runningCount={runningCount}
         onOpenSecurity={() => { setActiveView('workspace'); setMobileNavOpen(false); }}
         onOpenPersonalization={() => { setPersonaOpen(true); setMobileNavOpen(false); }}
@@ -605,8 +618,10 @@ export default function App() {
               cards={cards}
               clusterStatus={clusterStatus}
               onRefreshNodes={handleRefreshAllNodes}
-              onReconnectNode={handleReconnectNode}
-              onSwitchCluster={handleSwitchCluster}
+              onReconnectNode={(id) => id === 'laptop'
+                ? handleReconnectNode(id)
+                : requestClusterSwitch(id === 'pool' ? 'pool2' : 'daily')}
+              onSwitchCluster={requestClusterSwitch}
               onDownloadModel={handleDownloadPoolModel}
               onBenchmarkCluster={handleBenchmarkCluster}
               onOptimizeNetwork={handleOptimizeClusterNetwork}
@@ -630,6 +645,40 @@ export default function App() {
         </div>
       </main>
 
+      {clusterConfirmation && (
+        <dialog
+          ref={clusterDialogRef}
+          aria-labelledby="cluster-confirmation-title"
+          onClose={() => setClusterConfirmation(null)}
+          className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-white/15 bg-[#1d1d1d] p-5 text-white shadow-xl backdrop:bg-black/65"
+        >
+          <h2 id="cluster-confirmation-title" className="text-base font-semibold">
+            {clusterConfirmation.action === 'reload' ? 'Reload the pool?'
+              : clusterConfirmation.modelLabel ? `Load ${clusterConfirmation.modelLabel}?`
+              : clusterConfirmation.mode === 'daily' ? 'Switch to Daily mode?'
+              : `Switch to the ${clusterConfirmation.mode === 'pool3' ? 'three' : 'two'}-GPU pool?`}
+          </h2>
+          <p className="mt-2 text-sm text-[#b4b4b4]">
+            Distragent will restart the affected model servers. Inference on those servers will be unavailable during startup.
+          </p>
+          <form method="dialog" className="mt-5 flex flex-wrap justify-end gap-2">
+            <button autoFocus className="rounded-lg bg-white/10 px-4 py-2 text-sm">Cancel</button>
+            <button
+              type="button"
+              disabled={clusterStatus?.switching}
+              onClick={() => {
+                const { mode, opts } = clusterConfirmation;
+                clusterDialogRef.current?.close();
+                setClusterConfirmation(null);
+                void handleSwitchCluster(mode, opts);
+              }}
+              className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50"
+            >
+              {clusterConfirmation.action === 'reload' ? 'Reload Pool' : clusterConfirmation.modelLabel ? 'Load Model' : 'Switch Mode'}
+            </button>
+          </form>
+        </dialog>
+      )}
       <PersonalizationModal
         open={personaOpen}
         onClose={() => setPersonaOpen(false)}
