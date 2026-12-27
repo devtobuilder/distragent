@@ -59,6 +59,11 @@ process.on('uncaughtException', (err) => logOriginError('uncaughtException', err
 process.on('unhandledRejection', (err) => logOriginError('unhandledRejection', err));
 
 const config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+config.defaultWorkspace = path.resolve(ROOT_DIR, process.env.DISTRAGENT_WORKSPACE ||
+  (config.defaultWorkspace && fs.existsSync(config.defaultWorkspace)
+    ? config.defaultWorkspace
+    : path.join(DATA_DIR, 'workspace')));
+fs.mkdirSync(config.defaultWorkspace, { recursive: true });
 const PORT = Number(process.env.DISTRAGENT_PORT || process.argv[2] || config.port || 18000);
 const HOST = process.env.DISTRAGENT_HOST || '127.0.0.1';
 const NODES = Object.fromEntries(config.nodes.map(n => [n.id, n]));
@@ -132,44 +137,21 @@ function savePersonalization() {
   catch {}
 }
 
-cards = loadJson(CARDS_FILE, [
-  {
-    id: 'card_welcome',
-    title: 'Verify 3-GPU racing-game test suite',
-    prompt: 'Run the 16-check Playwright verification suite on C:\\Users\\pickl\\racing-game and report status.',
-    column: 'backlog', // backlog | running | review | done
-    mode: 'test',      // swarm | coder | browse | test
-    node: 'main',
-    nodes: ['main'],
-    cwd: config.defaultWorkspace,
-    files: [],
-    noThink: true,
-    worktree: true,
-    headed: false,
-    status: 'idle',
-    createdAt: new Date().toISOString(),
-    startedAt: null,
-    endedAt: null,
-    durationSec: null,
-    exitCode: null,
-    screenshots: [],
-    logs: [],
-  },
-]);
+cards = loadJson(CARDS_FILE, []);
 for (const c of cards) {
   if (c.status === 'running') { c.status = 'interrupted'; c.column = 'review'; }
 }
 saveCards();
 chats = loadJson(CHATS_FILE, []);
 projects = loadJson(PROJECTS_FILE, [
-  { id: 'proj_racing', name: 'racing-game', path: config.defaultWorkspace, description: '3D Three.js arcade racing game', createdAt: new Date().toISOString() },
+  { id: 'proj_workspace', name: path.basename(config.defaultWorkspace), path: config.defaultWorkspace, description: 'Default workspace for local projects', createdAt: new Date().toISOString() },
   { id: 'proj_distragent', name: 'Distragent', path: ROOT_DIR, description: 'Distributed local AI syndicate app', createdAt: new Date().toISOString() },
 ]);
 saveProjects();
 personalization = loadJson(PERSONALIZATION_FILE, {
   enabled: true,
   nickname: '',
-  aboutUser: 'I build local AI systems and games on a 3-GPU Windows/Ubuntu cluster.',
+  aboutUser: '',
   preset: 'balanced',
   customInstructions: 'Be clear, practical, and natural. Keep spoken responses concise and conversational.',
   voiceId: 'af_heart',

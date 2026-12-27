@@ -1,8 +1,8 @@
 # Distragent
 
-**100% local multi-GPU distributed AI agent workspace** — combining a sleek Open WebUI-inspired chat & vision interface with a live **Kanban board**, **parallel multi-node sub-agent orchestration**, **Playwright browser automation**, **local VLM Computer Vision QA**, and **remote HTTPS web access** via Cloudflare Tunnel.
+Distragent is a local-first workspace for orchestrating distributed LLM systems and multi-GPU coding agents. It combines chat and vision with project plans, Kanban, isolated worker assignments, verification, and workflow recovery.
 
-> Licensed under the **MIT License**. Zero cloud LLM dependencies. Designed specifically for consumer multi-GPU clusters running `llama-server` (or any OpenAI-compatible local runtime).
+Start with one OpenAI-compatible local endpoint, then add worker endpoints or set up a supported GPU pool. See the [installation guide](INSTALL.md) for setup, configuration, and Windows packaging. Cloud manager and remote access integrations are optional.
 
 ## Key Features
 - **Open WebUI-Inspired Chat & Multimodal Vision**: Streaming chat with Markdown/GFM rendering, code blocks with 1-click copy, drag-and-drop / Ctrl+V screenshot uploads automatically routed to your local Vision GPU (`llama-server --mmproj`).
@@ -13,7 +13,7 @@
 
 ## Quick Start
 ```bash
-npm install
+npm ci
 npm run build
 npm start
 ```
