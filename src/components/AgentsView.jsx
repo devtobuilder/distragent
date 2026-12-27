@@ -293,7 +293,9 @@ export default function AgentsView({
                     : 'AES-NI SSH Tunnel · SSD Cache ON'}
                 </span>
               )}
-              {onOptimizeNetwork && (!clusterStatus?.network?.dellDirectReachable || !clusterStatus?.network?.laptopDirectReachable) && (
+              {onOptimizeNetwork && clusterStatus?.network && clusterStatus.transport !== 'direct_tcp' &&
+                (!clusterStatus.network.dellDirectReachable ||
+                  (poolMode === 'pool3' && !clusterStatus.network.laptopDirectReachable)) && (
                 <button
                   type="button"
                   disabled={netBusy || clusterStatus?.switching}
@@ -399,7 +401,7 @@ export default function AgentsView({
             </div>
           )}
 
-          {clusterStatus?.network && (!clusterStatus.network.dellDirectReachable || !clusterStatus.network.laptopDirectReachable) && (
+          {clusterStatus?.network && !clusterStatus.network.dellDirectReachable && (
             <div className="rounded-xl bg-[#1e1e1e] border border-white/[0.07] px-3 py-2 text-[11px] text-[#b4b4b4] space-y-1">
               {!clusterStatus.network.dellDirectReachable && (
                 <div>
@@ -408,12 +410,6 @@ export default function AgentsView({
                     ? 'Open Setup Direct Raw TCP above to configure Main. To apply the rule manually on Dell: '
                     : 'Run once on Dell Ubuntu to bypass SSH: '}
                   <code className="text-sky-300 select-all">{clusterStatus.network.dellUfwHint}</code>
-                </div>
-              )}
-              {!clusterStatus.network.laptopDirectReachable && clusterStatus.network.laptopUfwHint && (
-                <div>
-                  <strong className="text-fuchsia-300">Laptop Direct TCP (for 3-GPU Pool):</strong> Run once on Laptop Ubuntu:{' '}
-                  <code className="text-sky-300 select-all">{clusterStatus.network.laptopUfwHint}</code>
                 </div>
               )}
             </div>

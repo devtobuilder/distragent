@@ -29,10 +29,13 @@ test('ClusterManager exposes speed profiles and detects Direct Raw TCP Ethernet 
 
 test('ClusterManager detects active mode, rejects invalid modes, and runs live speed benchmark', async () => {
   const events = [];
+  let rpc = '10.10.10.2:50052';
+  let visionOnline = false;
   const mgr = createClusterManager({
     broadcast: (ev, data) => events.push({ ev, data }),
     execPs: async (script) => {
       if (script.includes('Get-NetAdapter')) return { ok: true, stdout: '12\n', stderr: '' };
+      if (script.includes('Win32_Process')) return { ok: true, stdout: `llama-server.exe --rpc "${rpc}" --split-mode layer` };
       return { ok: true, stdout: '', stderr: '' };
     },
     execCmd: async (cmd) => {
@@ -42,7 +45,8 @@ test('ClusterManager detects active mode, rejects invalid modes, and runs live s
     },
     httpFetch: async (url) => {
       if (url.endsWith(':18083/health')) return { ok: true, status: 200, json: { status: 'ok' } };
-      if (url.endsWith(':18082/health')) return { ok: true, status: 200, json: { status: 'ok' } };
+      if (url.endsWith(':18082/health') && visionOnline) return { ok: true, status: 200, json: { status: 'ok' } };
+      if (url.endsWith(':18083/props')) return { ok: true, json: { model_path: 'C:\\models\\Qwen3.8-27B-UD-Q3_K_XL.gguf' } };
       if (url.endsWith(':18083/v1/chat/completions')) {
         return {
           ok: true,
@@ -58,6 +62,11 @@ test('ClusterManager detects active mode, rejects invalid modes, and runs live s
   });
 
   assert.equal(await mgr.detectActiveMode(), 'pool2');
+  assert.equal(mgr.getStatus().activeModelId, 'qwen3.8-27b-q3');
+  rpc += ',192.168.137.59:50052';
+  visionOnline = true;
+  assert.equal(await mgr.detectActiveMode(), 'pool3');
+  rpc = '10.10.10.2:50052';
   await assert.rejects(() => mgr.switchMode('invalid_mode'), /Invalid cluster mode/);
 
   const bench = await mgr.benchmark();

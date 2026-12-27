@@ -477,14 +477,34 @@ function createClusterManager({
   }
 
   async function detectActiveMode() {
-    const [poolH, mainH, dellH, lapH] = await Promise.all([
+    if (state.switching) return state.activeMode;
+    const [poolH, mainH, dellH] = await Promise.all([
       httpFetch('http://127.0.0.1:18083/health', {}, 1500),
       httpFetch('http://127.0.0.1:18080/health', {}, 1500),
       httpFetch('http://127.0.0.1:18081/health', {}, 1500),
-      httpFetch('http://127.0.0.1:18082/health', {}, 1500),
     ]);
+    if (state.switching) return state.activeMode;
     if (poolH.ok && poolH.json?.status === 'ok') {
-      state.activeMode = lapH.ok && lapH.json?.status === 'ok' ? 'pool2' : 'pool3';
+      const [processInfo, props] = await Promise.all([
+        execPs(
+          "$listener = Get-NetTCPConnection -LocalPort 18083 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($listener) { (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $listener.OwningProcess)).CommandLine }",
+          { timeoutMs: 4000 },
+        ),
+        httpFetch('http://127.0.0.1:18083/props', {}, 1500),
+      ]);
+      if (state.switching) return state.activeMode;
+      const rpc = (processInfo.stdout || '').match(/(?:^|\s)--rpc(?:\s+|=)(?:"([^"]+)"|([^\s"]+))/);
+      const endpoints = (rpc?.[1] || rpc?.[2] || '').split(',').filter(Boolean);
+      if (endpoints.length === 1 || endpoints.length === 2) {
+        state.activeMode = endpoints.length === 2 ? 'pool3' : 'pool2';
+      } else if (state.activeMode !== 'pool2' && state.activeMode !== 'pool3') {
+        state.activeMode = 'unknown';
+      }
+      const modelPath = props.json?.model_path;
+      if (props.ok && typeof modelPath === 'string') {
+        const file = modelPath.split(/[\\/]/).pop().toLowerCase();
+        state.activeModelId = POOL_MODELS.find(model => model.file.toLowerCase() === file)?.id || null;
+      }
     } else if ((mainH.ok && mainH.json?.status === 'ok') || (dellH.ok && dellH.json?.status === 'ok')) {
       state.activeMode = 'daily';
     } else {
