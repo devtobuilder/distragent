@@ -37,6 +37,29 @@ const ESCALATION_MODES = [
   },
 ];
 
+function formatCallDuration(ms) {
+  const n = Math.max(0, Number(ms) || 0);
+  if (n < 1000) return `${Math.round(n)}ms`;
+  if (n < 60000) return `${(n / 1000).toFixed(1)}s`;
+  const mins = Math.floor(n / 60000);
+  const secs = Math.round((n % 60000) / 1000);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function formatCallUsd(usd) {
+  const v = Math.max(0, Number(usd) || 0);
+  if (v === 0) return '$0.00';
+  if (v < 0.01) return `$${v.toFixed(4)}`;
+  return `$${v.toFixed(3)}`;
+}
+
+function formatCallTokens(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
 function formatGeminiQuota(provider) {
   const rows = Array.isArray(provider?.usage) ? provider.usage : [];
   if (!rows.length) return '';
@@ -97,8 +120,12 @@ export default function PersonalizationModal({
   const activeEffort = cloudManager?.effort || 'medium';
   const activeMode = cloudManager?.mode || 'on_stuck';
   const totalCalls = Number(cloudManager?.totalCalls || 0);
+  const totalCostUsd = Number(cloudManager?.totalCostUsd || 0);
+  const recentCalls = Array.isArray(cloudManager?.recentCalls) ? cloudManager.recentCalls : [];
   const geminiProv = cloudManager?.providers?.['gemini-neon'] || null;
   const astraProv = cloudManager?.providers?.['astra-6.3'] || null;
+  const geminiTotals = cloudManager?.usageTotals?.['gemini-neon'] || null;
+  const astraTotals = cloudManager?.usageTotals?.['astra-6.3'] || null;
   const geminiQuota = formatGeminiQuota(geminiProv);
   const activeModeMeta = ESCALATION_MODES.find((m) => m.id === activeMode) || ESCALATION_MODES[0];
 
@@ -122,9 +149,9 @@ export default function PersonalizationModal({
       const ms = res?.ms ?? (Date.now() - t0);
       if (res?.ok) {
         const reply = String(res.advice || 'READY').trim().split(/\r?\n/)[0].slice(0, 48);
-        setTestResult({ ok: true, text: reply || 'READY', ms });
+        setTestResult({ ok: true, text: reply || 'READY', ms, usage: res.usage || null });
       } else {
-        setTestResult({ ok: false, text: res?.error || 'Manager test failed', ms });
+        setTestResult({ ok: false, text: res?.error || 'Manager test failed', ms, usage: null });
       }
     } catch (e) {
       setTestResult({ ok: false, text: e.message || 'Manager test failed', ms: Date.now() - t0 });
@@ -377,6 +404,10 @@ export default function PersonalizationModal({
             <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-2 flex-wrap">
               <div className="text-[11.5px] text-[#9b9b9b] font-mono">
                 {totalCalls} cloud calls
+                {totalCostUsd > 0 ? ` · ${formatCallUsd(totalCostUsd)} API eq` : ''}
+                {(geminiTotals?.calls || astraTotals?.calls)
+                  ? ` (Neon ${formatCallUsd(geminiTotals?.costUsd || 0)} · Astra ${formatCallUsd(astraTotals?.costUsd || 0)})`
+                  : ''}
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -400,6 +431,32 @@ export default function PersonalizationModal({
               </div>
             </div>
 
+            {recentCalls.length > 0 && (
+              <details className="rounded-xl bg-[#111111] border border-white/[0.06] text-[11px]">
+                <summary className="cursor-pointer px-3 py-2 text-[#b4b4b4] hover:text-white flex items-center justify-between">
+                  <span>Recent Cloud Escalations ({recentCalls.length})</span>
+                  <span className="text-[#7a7a7a] font-mono">Plan quota · API eq cost</span>
+                </summary>
+                <div className="px-3 pb-2.5 space-y-1.5 max-h-40 overflow-y-auto border-t border-white/[0.05] pt-2">
+                  {recentCalls.slice(0, 6).map((c, idx) => (
+                    <div key={`${c.ts || idx}-${idx}`} className="flex items-center justify-between gap-2 font-mono text-[10.5px]">
+                      <span className="truncate min-w-0 flex items-center gap-1.5">
+                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${c.ok ? 'bg-emerald-400' : 'bg-red-400'}`} />
+                        <span className="text-[#e5e5e5] shrink-0">{c.manager === 'astra-6.3' ? 'Astra' : 'Neon'}</span>
+                        <span className="text-[#7a7a7a] shrink-0">{formatCallDuration(c.ms)}</span>
+                        <span className="text-[#8e8e8e] truncate">{c.summary || c.source}</span>
+                      </span>
+                      <span className="shrink-0 text-[#a3a3a3]">
+                        {c.usage
+                          ? `${formatCallTokens(c.usage.inputTokens)}/${formatCallTokens(c.usage.outputTokens)} · ${c.usage.estimated ? '~' : ''}${formatCallUsd(c.usage.costUsd)}`
+                          : (c.ok ? 'plan' : 'err')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+
             {testResult && (
               <div className={`px-3 py-2 rounded-xl text-xs flex items-center justify-between gap-2 border ${
                 testResult.ok
@@ -413,7 +470,10 @@ export default function PersonalizationModal({
                   <span className="truncate">{testResult.text}</span>
                 </span>
                 <span className="font-mono text-[11px] opacity-80 shrink-0">
-                  {testResult.ms >= 1000 ? `${(testResult.ms / 1000).toFixed(1)}s` : `${testResult.ms}ms`}
+                  {formatCallDuration(testResult.ms)}
+                  {testResult.usage
+                    ? ` · ${testResult.usage.estimated ? '~' : ''}${formatCallUsd(testResult.usage.costUsd)} eq`
+                    : ''}
                 </span>
               </div>
             )}

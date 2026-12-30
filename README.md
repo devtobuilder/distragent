@@ -2,7 +2,7 @@
 
 Distragent is a local-first workspace for orchestrating distributed LLM systems and multi-GPU coding agents. It combines chat and vision with project plans, Kanban, isolated worker assignments, verification, and workflow recovery.
 
-Start with one OpenAI-compatible local endpoint, then add worker endpoints or set up a supported GPU pool. See the [installation guide](INSTALL.md) for setup, configuration, and Windows packaging. Cloud manager and remote access integrations are optional.
+Start with one OpenAI-compatible local endpoint, then add worker endpoints or set up a supported GPU pool. See the [installation guide](INSTALL.md) for setup, configuration, and Windows packaging, and [AGENTIC-ARCHITECTURE.md](AGENTIC-ARCHITECTURE.md) for Distragent's core ecosystem-agnostic agentic design rules. Cloud manager and remote access integrations are optional.
 
 ## Key Features
 - **Open WebUI-Inspired Chat & Multimodal Vision**: Streaming chat with Markdown/GFM rendering, code blocks with 1-click copy, drag-and-drop / Ctrl+V screenshot uploads automatically routed to your local Vision GPU (`llama-server --mmproj`).
@@ -21,13 +21,21 @@ Open `http://127.0.0.1:18000` (or double-click `Start-Distragent.cmd`).
 
 ### Run a local workflow
 
-Use **Agent** for file operations and delegation, or create a **3-GPU Swarm** card. The server saves the assignments and keeps running them when the chat closes. It schedules disjoint assignments across available nodes, runs the project's configured verification, and queues targeted repairs when checks fail.
+Ask for work in the chat composer. A local model chooses the tools for the request. For example, “Draft a plan to improve navigation” saves a draft. “Start the current plan” starts the next unfinished milestone for this chat. **Run Next** does the same directly. Check the plan's Auto-Run setting before starting if you want subsequent milestones to run automatically.
 
-To change an existing plan, select its project and click **Use 3-GPU Swarm** on the plan card, or send “Update the plan so that it uses a swarm.” in Chat. Pause any running milestone first. This changes unfinished milestones only and leaves Auto-Run unchanged. **Run Next** starts the earliest unfinished milestone, including a paused one. Check the worker cards in Kanban for the actual assignments.
+While a task is active, type an update and press **Steer** or Enter to change direction. Workers receive updates at a safe step. An operation already in progress may finish first. **Queue** saves a separate text follow-up until the current task settles. Queued messages stay in this browser tab and wait for the same chat and project to be selected. Reloading clears them. **Cancel** removes a queued message. **Stop** clears that chat's queue and requests cancellation of active work.
 
-Use **3-GPU Swarm** beside the chat composer or begin a message with `/swarm` to queue a tracked run immediately. Explicit requests to execute with Main, Dell, and Laptop also start a tracked run. A direct chat edit that has no successful check queues a verification card automatically.
+Check the tool results and worker cards for evidence. **Dispatched** means the server created a worker card. **Files changed** identifies a recorded edit. **Incomplete** means the requested action or final response could not be confirmed. Automated checks cover the commands shown. For appearance changes, request a screenshot and inspect the rendered page.
 
-A three-GPU launch waits for all three GPU slots and requires an independent assignment for each worker. If the planner cannot produce that split, the workflow reports the blocker. Later repair rounds use as many workers as the remaining changes can safely share.
+Pooled GPUs run one shared model. Independent nodes can take separate assignments with disjoint file ownership. The server saves dispatched work, runs configured verification and queues targeted repairs when checks fail.
+
+### Inspect a website
+
+Ask “Compare my website’s rendered page with the source and explain what looks unfinished.” Distragent can open a local production build in hidden Chromium, inspect visible controls and layout, trace static imports from the HTML entry point, and check its draft against those observations. A build can differ from the current source. Provide the running preview URL when investigating a specific deployment or a site that needs server routes.
+
+**DOM inspected** covers measured page structure and resources. **Layout and pixels measured** adds local screenshot statistics such as low-contrast bands. Neither confirms interactions that were never exercised. **DOM and vision inspected** requires successful vision analysis on the same screenshot. Captures are saved in the selected project's screenshots folder.
+
+For a local static build without a running API, you can put public test responses in `.distragent/preview-api.json` in the project folder. For example, `{"routes":{"/api/items":{"items":[]}}}` supplies a read-only GET response for that exact path. Keep private data out of this file. Distragent labels snapshots in the inspection results. Supplied URLs use their own live endpoints.
 
 ### Three-worker Kanban runs
 

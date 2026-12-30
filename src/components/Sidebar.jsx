@@ -328,7 +328,7 @@ export default function Sidebar({
             </div>
             <span className="text-xs font-medium text-[#d4d4d4] truncate">
               {clusterStatus?.switching
-                ? `Switching (${clusterStatus.progress || 0}%)…`
+                ? clusterStatus.phase === 'loading_model' ? 'Loading model…' : `Switching (${clusterStatus.progress || 0}%)…`
                 : agents.some((a) => a.id === 'pool' && a.status !== 'offline')
                 ? '27B Pool + Vision'
                 : `${onlineCount}/${agents.length || 3} GPUs Online`}

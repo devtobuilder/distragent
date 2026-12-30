@@ -67,7 +67,7 @@ export class MicRecorder {
     this.ctx = new (window.AudioContext || window.webkitAudioContext)();
     this.sampleRate = this.ctx.sampleRate;
     const source = this.ctx.createMediaStreamSource(this.stream);
-    this.processor = this.ctx.createScriptProcessor(4096, 1, 1);
+    this.processor = this.ctx.createScriptProcessor(2048, 1, 1);
     this.active = true;
 
     this.processor.onaudioprocess = (e) => {
@@ -99,8 +99,22 @@ export class MicRecorder {
     if (this.ctx) { try { await this.ctx.close(); } catch {} this.ctx = null; }
     if (this.stream) { this.stream.getTracks().forEach(t => t.stop()); this.stream = null; }
 
-    let total = 0;
-    for (const c of this.chunks) total += c.length;
+    return this.takeRecording();
+  }
+
+  get bufferedSeconds() {
+    return this.chunks.reduce((total, chunk) => total + chunk.length, 0) / this.sampleRate;
+  }
+
+  takeRecording() {
+    const recording = this.snapshotRecording();
+    this.chunks = [];
+    this.heardSpeech = false;
+    return recording;
+  }
+
+  snapshotRecording() {
+    const total = this.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     const merged = new Float32Array(total);
     let off = 0;
     for (const c of this.chunks) { merged.set(c, off); off += c.length; }
@@ -109,11 +123,32 @@ export class MicRecorder {
   }
 }
 
-export async function transcribeLocalWav(wavBlob) {
+// Only one request may be active. After it finishes take the newest audio,
+// skipping intermediate snapshots instead of queuing stale transcriptions.
+export function nextDictationStep(session, now = Date.now()) {
+  if (session.pending || session.stopping) return null;
+  const { bufferedSeconds, heardSpeech, lastSpeechAt } = session.rec;
+  if (!heardSpeech) return bufferedSeconds >= 0.75 ? 'discard' : null;
+  if (bufferedSeconds >= 6 || (bufferedSeconds >= 0.55 && now - lastSpeechAt >= 380)) return 'final';
+  return bufferedSeconds >= 0.42 && bufferedSeconds - session.previewSeconds >= 0.32 ? 'preview' : null;
+}
+
+export function updateDictationPreview(previous, words, confirmed) {
+  let newWords = 0;
+  return words.map((text, index) => {
+    const prior = previous[index];
+    const provisional = index >= confirmed;
+    if (prior?.text === text) return prior.provisional === provisional ? prior : { ...prior, provisional };
+    return { text, provisional, delay: prior ? null : Math.min(newWords++ * 12, 36) };
+  });
+}
+
+export async function transcribeLocalWav(wavBlob, { preview = false } = {}) {
   const res = await fetch('/api/voice/stt', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'audio/wav' },
+    headers: { 'Content-Type': 'audio/wav', ...(preview ? { 'X-Dictation-Preview': '1' } : {}) },
+    signal: AbortSignal.timeout(preview ? 2500 : 45000),
     body: wavBlob,
   });
   const data = await res.json().catch(() => ({}));

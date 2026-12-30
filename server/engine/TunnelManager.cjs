@@ -8,7 +8,18 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
-const { killProcessTree } = require('./Tool-Manager.cjs');
+const { setTimeout: delay } = require('node:timers/promises');
+
+function killProcessTree(proc) {
+  if (!proc || !proc.pid) return;
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      try { process.kill(-proc.pid, 'SIGKILL'); } catch { proc.kill('SIGKILL'); }
+    }
+  } catch {}
+}
 
 function nowTime() {
   return new Date().toTimeString().slice(0, 8);
@@ -50,6 +61,18 @@ function normalizeUrl(raw) {
   return 'https://' + s.replace(/^\/+|\/+$/g, '');
 }
 
+async function probeQuickTunnel(url) {
+  try {
+    const response = await fetch(`${url}/health`, {
+      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(4000),
+    });
+    if (![200, 503].includes(response.status)) return false;
+    return (await response.json()).app === 'Distragent';
+  } catch {
+    return false;
+  }
+}
+
 function createTunnelManager({
   port = 18000,
   dataFile = path.resolve(__dirname, '..', '..', 'data', 'tunnel.json'),
@@ -58,6 +81,7 @@ function createTunnelManager({
   findBinary = findCloudflaredBinary,
   spawnProc = spawn,
   killTree = killProcessTree,
+  probePublicOrigin = probeQuickTunnel,
 } = {}) {
   let savedConfig = { token: '', customHostname: '', lastMode: 'quick' };
   try {
@@ -121,6 +145,38 @@ function createTunnelManager({
     const safe = savedConfig.token ? clean.split(savedConfig.token).join('***TOKEN***') : clean;
     state.logs.push({ ts: nowTime(), text: safe.slice(0, 300), level });
     if (state.logs.length > 50) state.logs = state.logs.slice(-50);
+  }
+
+  async function watchQuickTunnel(child, url) {
+    let failures = 0;
+    const current = () => activeChild === child && !stoppingExplicitly;
+    while (current()) {
+      const ready = await probePublicOrigin(url).catch(() => false);
+      if (!current()) return;
+      if (ready) {
+        failures = 0;
+        if (!state.running || state.url !== url) {
+          state.status = 'running';
+          state.running = true;
+          state.url = url;
+          state.error = null;
+          pushLog(`Tunnel ONLINE: ${url}`);
+          emit();
+        }
+      } else {
+        failures++;
+        if ((state.running && failures >= 2) || failures === 10) {
+          const message = 'Waiting for Cloudflare DNS and the public connection to Distragent.';
+          state.status = 'starting';
+          state.running = false;
+          state.url = null;
+          state.error = message;
+          pushLog(message, 'warn');
+          emit();
+        }
+      }
+      await delay(state.running ? 15000 : 1800, undefined, { ref: false });
+    }
   }
 
   function updateConfig({ token, customHostname, clearToken = false } = {}) {
@@ -203,18 +259,19 @@ function createTunnelManager({
     state.pid = child.pid || null;
     emit();
 
+    let quickCandidate = null;
     const handleLine = (rawLine) => {
+      if (activeChild !== child || stoppingExplicitly) return;
       const line = String(rawLine || '').trim();
       if (!line) return;
 
       // Capture quick tunnel trycloudflare.com URL
       const quickMatch = line.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-      if (quickMatch && !state.url) {
-        state.url = quickMatch[0];
-        state.status = 'running';
-        state.running = true;
-        pushLog(`Tunnel ONLINE: ${state.url}`);
+      if (targetMode === 'quick' && quickMatch && !quickCandidate) {
+        quickCandidate = quickMatch[0];
+        pushLog('Cloudflare assigned a Quick Tunnel address. Checking public reachability.');
         emit();
+        void watchQuickTunnel(child, quickCandidate);
         return;
       }
 
@@ -249,9 +306,11 @@ function createTunnelManager({
     attachStream(child.stderr);
 
     child.on('error', (err) => {
-      if (activeChild === child) activeChild = null;
+      if (activeChild !== child) return;
+      activeChild = null;
       state.status = 'error';
       state.running = false;
+      state.url = null;
       state.pid = null;
       state.error = err.message;
       pushLog(`Tunnel error: ${err.message}`, 'error');
@@ -259,7 +318,8 @@ function createTunnelManager({
     });
 
     child.on('close', (code) => {
-      if (activeChild === child) activeChild = null;
+      if (activeChild !== child) return;
+      activeChild = null;
       state.pid = null;
       state.running = false;
       if (stoppingExplicitly) {
@@ -312,6 +372,7 @@ function createTunnelManager({
     state.url = null;
     state.pid = null;
     state.error = null;
+    stoppingExplicitly = false;
     emit();
     return getStatus();
   }

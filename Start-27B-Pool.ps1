@@ -166,7 +166,7 @@ if (Test-Path -LiteralPath $poolLog) { Clear-Content -LiteralPath $poolLog -Erro
 $startModelScript = Join-Path $outputsDir 'Start-Model.ps1'
 if ($ThreeNode) {
     Write-Host "Starting 3-GPU pooled coordinator on :18083 (Qwen3.8-27B Q4_K_M, ubatch=$MicroBatch)..." -ForegroundColor Green
-    $procInfo = & $startModelScript -ModelPath $modelFile -RpcEndpoints '127.0.0.1:15052,127.0.0.1:25052' -TensorSplit '35,27,38' -MicroBatch $MicroBatch -ReasoningBudget $ReasoningBudget
+    $procInfo = & $startModelScript -ModelPath $modelFile -RpcEndpoints '127.0.0.1:15052,127.0.0.1:25052' -TensorSplit '35,35,30' -MicroBatch $MicroBatch -ReasoningBudget $ReasoningBudget
 } else {
     Write-Host "Starting 2-GPU pooled coordinator on :18083 (Qwen3.8-27B Q3_K_XL, ubatch=$MicroBatch)..." -ForegroundColor Green
     $procInfo = & $startModelScript -ModelPath $modelFile -RpcEndpoints '127.0.0.1:15052' -TensorSplit '55,45' -MicroBatch $MicroBatch -ReasoningBudget $ReasoningBudget

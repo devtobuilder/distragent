@@ -5,6 +5,47 @@ const os = require('node:os');
 const path = require('node:path');
 const { createClusterManager, POOL_PROFILES } = require('./ClusterManager.cjs');
 
+test('startup adopts a changed laptop lease only after pinned SSH verification', async () => {
+  for (const trusted of [false, true]) {
+    let verification;
+    const mgr = createClusterManager({
+      laptopAddress: '192.168.137.59',
+      laptopMac: '02-00-00-00-00-01',
+      execPs: async script => ({
+        ok: true, stdout: script.includes('Get-NetNeighbor') ? '192.168.137.169\n' : '',
+      }),
+      execCmd: async (cmd, args) => {
+        if (cmd === 'ssh' && args.at(-1) === 'true') verification = args;
+        return { ok: trusted, stdout: '' };
+      },
+      httpFetch: async () => ({ ok: false, status: 0 }),
+      tcpProbe: async () => false,
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(verification.includes('HostKeyAlias=workbench-laptop'));
+    assert.ok(verification.includes('StrictHostKeyChecking=yes'));
+    assert.ok(verification.includes('ainode2@192.168.137.169'));
+    assert.equal(mgr.getStatus().network.laptopDirectEndpoint,
+      trusted ? '192.168.137.169:50052' : '192.168.137.59:50052');
+  }
+});
+
+test('only Gemma 26B uses its installed, complete projector', t => {
+  const { projectorArgs, POOL_MODELS, poolMicroBatch } = require('./ClusterManager.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vision-args-'));
+  t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
+  const model = POOL_MODELS.find(m => m.id === 'gemma4-26b-a4b-q4');
+  const file = path.join(dir,model.projector);
+  assert.equal(poolMicroBatch(model,POOL_PROFILES.fast,undefined,false),32);
+  assert.equal(poolMicroBatch(model,POOL_PROFILES.fast,undefined,true),280);
+  assert.equal(poolMicroBatch(model,POOL_PROFILES.max_ctx,32,true),280);
+  assert.deepEqual(projectorArgs(model,dir),[]);
+  fs.writeFileSync(file,'GGUF');
+  assert.deepEqual(projectorArgs(model,dir),[]);
+  assert.deepEqual(projectorArgs({...model,projectorBytes:4},dir),['--mmproj',file,'--no-mmproj-offload']);
+  for (const other of POOL_MODELS.filter(m => m !== model)) assert.deepEqual(projectorArgs(other,dir),[]);
+});
+
 test('ClusterManager exposes speed profiles and detects Direct Raw TCP Ethernet readiness', async () => {
   assert.equal(POOL_PROFILES.fast.ctxSize, 40960);
   assert.equal(POOL_PROFILES.fast.microBatch, 8);
@@ -62,10 +103,26 @@ test('ClusterManager detects active mode, rejects invalid modes, and runs live s
   });
 
   assert.equal(await mgr.detectActiveMode(), 'pool2');
+  assert.equal(mgr.getStatus().transport, 'direct_tcp');
+  assert.equal(mgr.getStatus().network.dellDirectReachable, true);
   assert.equal(mgr.getStatus().activeModelId, 'qwen3.8-27b-q3');
   rpc += ',192.168.137.59:50052';
   visionOnline = true;
   assert.equal(await mgr.detectActiveMode(), 'pool3');
+  assert.equal(mgr.getStatus().transport, 'direct_tcp');
+  await mgr.inspectDirectEthernet();
+  assert.equal(mgr.getStatus().network.laptopDirectReachable,true);
+  assert.deepEqual(mgr.getStatus().routes,{dell:'direct',laptop:'direct'});
+  rpc = '127.0.0.1:15052,192.168.137.59:50052';
+  await mgr.detectActiveMode();
+  assert.equal(mgr.getStatus().transport,'hybrid_tcp');
+  assert.deepEqual(mgr.getStatus().routes,{dell:'ssh',laptop:'direct'});
+  rpc = '127.0.0.1:15052,127.0.0.1:25052';
+  await mgr.detectActiveMode();
+  assert.equal(mgr.getStatus().transport,'ssh_aesni');
+  rpc = 'unrecognized:50100';
+  await mgr.detectActiveMode();
+  assert.equal(mgr.getStatus().transport,null);
   rpc = '10.10.10.2:50052';
   await assert.rejects(() => mgr.switchMode('invalid_mode'), /Invalid cluster mode/);
 
@@ -123,4 +180,32 @@ test('ClusterManager prompts UAC when elevated llama-server denies kill and hand
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('late boot, shutdown and changed lease publish presence without starting models', async () => {
+  let up = false, address = '192.168.137.59';
+  const updates = [], saved = [];
+  const mgr = createClusterManager({
+    laptopAddress:address, laptopMac:'02-00-00-00-00-01',
+    onLaptopAddress:ip=>saved.push(ip),
+    broadcast:(_,s)=>updates.push(s.network.devices),
+    httpFetch:async()=>({ok:false}),
+    execPs:async script=>({stdout:script.includes('Get-NetAdapter') ? '4' : up && script.includes('Get-NetNeighbor') ? address : ''}),
+    tcpProbe:async(host,port)=>up && port===22 && (host===address || host.endsWith('%4')),
+    execCmd:async(cmd,args)=>({ok:up && cmd==='ssh' && args.includes('StrictHostKeyChecking=yes') && args.at(-1)==='true'}),
+  });
+  await mgr.refreshDevices();
+  await new Promise(resolve=>setImmediate(resolve));
+  up = true;
+  await mgr.refreshDevices();
+  assert.deepEqual(updates.at(-1),{main:true,dell:true,laptop:true});
+  up = false;
+  await mgr.refreshDevices();
+  assert.deepEqual(updates.at(-1),{main:true,dell:false,laptop:false});
+  address = '192.168.137.176';
+  up = true;
+  await Promise.all([mgr.refreshDevices(),mgr.refreshDevices()]);
+  assert.deepEqual(saved,[address]);
+  assert.equal(updates.at(-1).laptop,true);
+  assert.equal(mgr.getStatus().activeMode,'offline');
 });

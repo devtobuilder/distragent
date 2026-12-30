@@ -1,7 +1,7 @@
 // Keep routing local. Inspect only the current instruction, never the system prompt.
 function currentText(messages) {
   const content = messages?.findLast(m => m.role === 'user')?.content;
-  return Array.isArray(content) ? content.map(p => p.text || '').join(' ') : String(content || '');
+  return Array.isArray(content) ? (content.find(p => p.type === 'text')?.text || '') : String(content || '');
 }
 
 function classifyTask(messages, tools = false) {
@@ -9,7 +9,7 @@ function classifyTask(messages, tools = false) {
   if (!tools && /^(?:please\s+)?(?:extract|summari[sz]e|translate|reformat|classify)\b/i.test(text)) return 'extract';
   if (/\b(?:review|debug|diagnose|audit|fix|bug|regression|traceback|stack trace|failing|troubleshoot|root cause)\b/i.test(text)) return 'review';
   if (/\b(?:plan|architecture|architect|design|reason|prove|derive|optimi[sz]e|complex|multi.file|refactor)\b/i.test(text)) return 'complex';
-  if (tools || text.length > 700 || /\b(?:implement|build|code|program|function|script|python|javascript|typescript|sql|algorithm|api|tests?)\b|```/i.test(text)) return 'code';
+  if (/\b(?:implement|build|code|program|function|script|python|javascript|typescript|sql|algorithm|api|tests?|create|engine|website|component|install|search|research|update|edit|modify|delete|rename|verify|lua|rust|c\+\+)\b|```/i.test(text)) return 'code';
   return 'chat';
 }
 
@@ -21,10 +21,10 @@ const order = {
   complex: ['pool', 'main', 'dell', 'laptop'],
 };
 
-function selectTarget(probes, requested, vision, { task = 'chat', tools = false, exclude = [] } = {}) {
+function selectTarget(probes, requested, vision, { task = 'chat', tools = false, agenticTools = false, exclude = [] } = {}) {
   const req = String(requested || 'auto').toLowerCase().trim();
   const eligible = probes.filter(p => p.online && !exclude.includes(p.id) &&
-    (!vision || (p.id === 'laptop' && p.vision)) &&
+    (!vision || p.vision === true) &&
     (!tools || (p.toolsSupported !== false && (!p.capabilities || p.capabilities.includes('tools')))));
   if (!eligible.length) throw new Error(vision ? 'No vision-capable local GPU is available.' : 'No compatible local GPU is available.');
   const explicit = eligible.find(p =>
@@ -33,7 +33,7 @@ function selectTarget(probes, requested, vision, { task = 'chat', tools = false,
     p.aliases?.some(a => String(a || '').toLowerCase() === req)
   );
   if (explicit) return explicit;
-  const preference = order[task] || order.code;
+  const preference = (agenticTools && task === 'chat') ? ['pool', 'main', 'dell', 'laptop'] : (order[task] || order.code);
   const needsLarge = ['complex', 'review', 'code'].includes(task);
   const large = eligible.filter(n => n.id === 'pool' || n.id === 'main' || n.id === 'dell');
   if (needsLarge && tools && !large.length) throw new Error('No eligible Pool, Main, or Dell worker is available.');

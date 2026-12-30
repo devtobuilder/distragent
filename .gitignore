@@ -7,3 +7,4 @@ data/
 .wb-worktrees/
 release/
 .electron-stage/
+benchmark/*.jsonl

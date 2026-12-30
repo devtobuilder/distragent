@@ -1,10 +1,13 @@
 {
   "name": "distragent",
-  "version": "1.0.0",
-  "description": "100% local multi-GPU distributed AI agent workspace — Open WebUI-inspired chat, Kanban sub-agent board, Playwright browser automation, local VLM vision QA, and remote HTTPS tunnel access.",
+  "version": "1.1.0",
+  "description": "Local multi-GPU AI workspace & interface shell powered by headless OpenCode — Web/Electron UI, local Whisper voice dictation, remote HTTPS tunnel, Kanban board, and 3-GPU cluster router.",
   "license": "MIT",
   "type": "module",
   "main": "electron/main.cjs",
+  "bin": {
+    "distragent": "./bin/distragent.cjs"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -14,8 +17,14 @@
     "build:exe": "node electron/make-icon.cjs && node electron/package-exe.cjs"
   },
   "dependencies": {
+    "@babel/parser": "7.29.21",
+    "defuddle": "^0.19.13",
+    "esbuild": "0.28.2",
     "kokoro-js": "^1.2.1",
+    "linkedom": "^0.18.15",
     "lucide-react": "^0.475.0",
+    "miniflare": "5.20261217.1",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "^9.0.3",

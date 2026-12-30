@@ -1,6 +1,8 @@
+import { clusterProgressLabel } from './lib/clusterProgress';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Menu, Sparkles, SlidersHorizontal, ShieldAlert, Loader2, AlertCircle, X, Cpu } from 'lucide-react';
 import { api } from './lib/api.js';
+import { resolveChatProject } from './lib/chatProject.js';
 import { hydrateSwarm, recordSwarmWorker } from './lib/swarmWorkers.js';
 import LoginScreen from './components/LoginScreen.jsx';
 import Sidebar from './components/Sidebar.jsx';
@@ -12,7 +14,7 @@ import WorkspaceView from './components/WorkspaceView.jsx';
 import PersonalizationModal from './components/PersonalizationModal.jsx';
 
 function makeEmptyChat(projectId = null) {
-  return { id: 'chat_' + Date.now().toString(36), projectId, title: 'New Chat', messages: [], updatedAt: new Date().toISOString() };
+  return { id: 'chat_' + crypto.randomUUID(), projectId, title: 'New Chat', messages: [], updatedAt: new Date().toISOString() };
 }
 
 function normalizeManagerStatus(data) {
@@ -36,6 +38,7 @@ export default function App() {
   const [plans, setPlans] = useState([]);
   const [selectedCardId, setSelectedCardId] = useState(null);
   const [chats, setChats] = useState([]);
+  const [chatClientId] = useState(() => crypto.randomUUID());
   const [activeChatId, setActiveChatId] = useState(null);
   const [voiceStatus, setVoiceStatus] = useState({ sttReady: false, ttsReady: false, voices: [] });
   const [personalization, setPersonalization] = useState({ enabled: true, preset: 'balanced', voiceId: 'af_heart', speechSpeed: 1.0 });
@@ -45,7 +48,14 @@ export default function App() {
   const [clusterBannerDismissed, setClusterBannerDismissed] = useState(false);
   const [personaOpen, setPersonaOpen] = useState(false);
 
-  const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0] || null;
+  const selectedChat = chats.find(c => c.id === activeChatId);
+  const activeProject = resolveChatProject(projects, selectedChat, activeProjectId);
+  useEffect(() => {
+    if (!activeProject || activeProject.id === activeProjectId) return;
+    setActiveProjectId(activeProject.id);
+    setCwd(activeProject.path);
+    localStorage.setItem('distragent_active_project', activeProject.id);
+  }, [activeProject, activeProjectId]);
 
   const loadAuth = useCallback(async () => {
     try {
@@ -106,12 +116,24 @@ export default function App() {
   const refreshClusterStatus = useCallback(async (refresh = false) => {
     try {
       const d = await api.getClusterStatus(refresh);
-      if (d?.cluster) setClusterStatus(d.cluster);
+      if (d?.cluster) setClusterStatus(prev =>
+        Date.parse(prev?.updatedAt) > Date.parse(d.cluster.updatedAt) ? prev : d.cluster);
       return d?.cluster || null;
     } catch {
       return null;
     }
   }, []);
+
+  useEffect(() => {
+    if (!clusterStatus?.switching || !authInfo?.authenticated) return;
+    let pending = false;
+    const timer = setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      try { await refreshClusterStatus(); } finally { pending = false; }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [clusterStatus?.switching, authInfo?.authenticated, refreshClusterStatus]);
 
   const handleRefreshAllNodes = useCallback(async () => {
     await Promise.all([refreshAgents(), refreshClusterStatus(true)]);
@@ -137,6 +159,7 @@ export default function App() {
   }, [refreshAgents]);
 
   const [clusterConfirmation, setClusterConfirmation] = useState(null);
+  const [backendRestartStatus, setBackendRestartStatus] = useState(null);
   const clusterDialogRef = React.useRef(null);
 
   useEffect(() => {
@@ -147,6 +170,44 @@ export default function App() {
   function requestClusterSwitch(mode, { action = 'switch', modelLabel, ...opts } = {}) {
     if (clusterStatus?.switching) return;
     setClusterConfirmation({ mode, action, modelLabel, opts });
+  }
+
+  async function restartBackend() {
+    setBackendRestartStatus({ pending: true, text: 'Restarting Distragent. Waiting to reconnect…' });
+    try {
+      let prevBootId = null;
+      try {
+        const res = await api.restartBackend();
+        prevBootId = res?.bootId || null;
+        if (!prevBootId) throw new Error('This backend predates in-app restart. Use Restart-Distragent.cmd once to load the update.');
+      } catch (reqErr) {
+        if (!/failed to fetch|networkerror|load failed/i.test(String(reqErr?.message || ''))) {
+          throw reqErr;
+        }
+        // Socket may have closed mid-restart or backend may already be offline — poll briefly before failing.
+        setBackendRestartStatus({ pending: true, text: 'Backend connection closed — waiting for Distragent to come back online…' });
+      }
+      const deadline = Date.now() + (prevBootId ? 45000 : 12000);
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        let health;
+        try {
+          const response = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+          health = await response.json();
+        } catch {
+          continue;
+        }
+        if (health.app === 'Distragent' && health.bootId && (!prevBootId || health.bootId !== prevBootId)) {
+          window.location.reload();
+          return;
+        }
+      }
+      throw new Error(prevBootId
+        ? 'Distragent has not reconnected yet. Refresh this page to check again.'
+        : 'Distragent backend is not running. Double-click Restart-Distragent.cmd to start it.');
+    } catch (err) {
+      setBackendRestartStatus({ pending: false, text: err.message });
+    }
   }
 
   const handleSwitchCluster = useCallback(async (mode, opts = {}) => {
@@ -276,6 +337,7 @@ export default function App() {
     const ev = new EventSource('/api/events');
     let initialBuildVersion = null;
     ev.addEventListener('hello', (e) => {
+      refreshClusterStatus();
       try {
         const d = JSON.parse(e.data || '{}');
         if (d.buildVersion) {
@@ -308,6 +370,17 @@ export default function App() {
       try {
         setTunnelStatus(JSON.parse(e.data));
       } catch {}
+    });
+    ev.addEventListener('chat_saved', (e) => {
+      const { chat, clientId } = JSON.parse(e.data);
+      if (!chat?.id || clientId === chatClientId) return;
+      setChats(previous => previous.some(item => item.id === chat.id)
+        ? previous.map(item => item.id === chat.id ? chat : item)
+        : [chat, ...previous]);
+    });
+    ev.addEventListener('chat_deleted', (e) => {
+      const { id } = JSON.parse(e.data);
+      setChats(previous => previous.filter(chat => chat.id !== id));
     });
     ev.addEventListener('card', (e) => {
       const card = JSON.parse(e.data);
@@ -353,7 +426,7 @@ export default function App() {
     return <LoginScreen initialized={authInfo.initialized} remote={authInfo.remote} onSuccess={loadAuth} />;
   }
 
-  const activeChat = chats.find((c) => c.id === activeChatId) || makeEmptyChat(activeProject?.id || null);
+  const activeChat = selectedChat || makeEmptyChat(activeProject?.id || null);
   const runningCount = cards.filter((c) =>
     !c.lane && (
       c.status === 'running' ||
@@ -386,6 +459,7 @@ export default function App() {
     const fresh = makeEmptyChat(activeProject?.id || null);
     setChats((prev) => [fresh, ...prev]);
     setActiveChatId(fresh.id);
+    api.saveChat(fresh, chatClientId).catch(() => {});
   }
 
   function handleUpdateChat(updated, persist = true) {
@@ -402,7 +476,7 @@ export default function App() {
           return rest.image?.startsWith('data:') ? { ...rest, image: null } : rest;
         }),
       };
-      api.saveChat(slim).catch(() => {});
+      api.saveChat(slim, chatClientId).catch(() => {});
     }
   }
 
@@ -435,7 +509,7 @@ export default function App() {
       fresh.title = 'Vision QA: ' + imagePath.split(/[\\/]/).pop();
       fresh.messages = [
         { id: 'u1', role: 'user', content: `Inspect screenshot: ${imagePath}`, image: `/api/image?path=${encodeURIComponent(imagePath)}` },
-        { id: 'a1', role: 'assistant', node: 'laptop', vision: true, content: r.text },
+        { id: 'a1', role: 'assistant', node: r.node || 'vision', vision: true, content: r.text },
       ];
       handleUpdateChat(fresh, true);
       setActiveChatId(fresh.id);
@@ -512,7 +586,7 @@ export default function App() {
                 <div className="flex items-center gap-2 text-xs font-medium">
                   <span className="truncate">{clusterStatus.message || 'Switching GPU cluster…'}</span>
                   {clusterStatus.switching && (
-                    <span className="tabular-nums text-[11px] opacity-80 shrink-0">{clusterStatus.progress || 0}%</span>
+                    <span className="tabular-nums text-[11px] opacity-80 shrink-0">{clusterProgressLabel(clusterStatus)}</span>
                   )}
                 </div>
                 {clusterStatus.switching && (
@@ -604,6 +678,8 @@ export default function App() {
           {activeView === 'kanban' && (
             <KanbanView
               cards={cards}
+              activeProject={activeProject}
+              poolActive={agents.some(agent => agent.id === 'pool' && agent.status !== 'offline')}
               cwd={cwd}
               onChangeCwd={setCwd}
               onRefreshCards={refreshCards}
@@ -618,6 +694,9 @@ export default function App() {
               cards={cards}
               clusterStatus={clusterStatus}
               onRefreshNodes={handleRefreshAllNodes}
+              onRestartBackend={() => {
+                if (!backendRestartStatus?.pending) setClusterConfirmation({ action: 'backend' });
+              }}
               onReconnectNode={(id) => id === 'laptop'
                 ? handleReconnectNode(id)
                 : requestClusterSwitch(id === 'pool' ? 'pool2' : 'daily')}
@@ -645,6 +724,18 @@ export default function App() {
         </div>
       </main>
 
+      {backendRestartStatus && (
+        <div role="status" className="fixed inset-x-4 bottom-4 z-50 mx-auto flex max-w-lg items-center justify-between gap-3 rounded-xl border border-white/15 bg-[#242424] px-4 py-3 text-sm text-white shadow-xl">
+          <span>{backendRestartStatus.text}</span>
+          {backendRestartStatus.update && (
+            <button type="button" className="shrink-0 font-semibold underline" onClick={() => setClusterConfirmation({ action: 'backend' })}>Restart</button>
+          )}
+          {!backendRestartStatus.pending && (
+            <button type="button" aria-label="Dismiss" onClick={() => setBackendRestartStatus(null)}><X className="h-4 w-4" /></button>
+          )}
+        </div>
+      )}
+
       {clusterConfirmation && (
         <dialog
           ref={clusterDialogRef}
@@ -653,13 +744,16 @@ export default function App() {
           className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-white/15 bg-[#1d1d1d] p-5 text-white shadow-xl backdrop:bg-black/65"
         >
           <h2 id="cluster-confirmation-title" className="text-base font-semibold">
-            {clusterConfirmation.action === 'reload' ? 'Reload the pool?'
+            {clusterConfirmation.action === 'backend' ? 'Restart the Distragent backend?'
+              : clusterConfirmation.action === 'reload' ? 'Reload the pool?'
               : clusterConfirmation.modelLabel ? `Load ${clusterConfirmation.modelLabel}?`
               : clusterConfirmation.mode === 'daily' ? 'Switch to Daily mode?'
               : `Switch to the ${clusterConfirmation.mode === 'pool3' ? 'three' : 'two'}-GPU pool?`}
           </h2>
           <p className="mt-2 text-sm text-[#b4b4b4]">
-            Distragent will restart the affected model servers. Inference on those servers will be unavailable during startup.
+            {clusterConfirmation.action === 'backend'
+              ? 'Distragent will briefly disconnect. Model servers stay running. A temporary Cloudflare link may change, so restart locally if you rely on that link.'
+              : 'Distragent will restart the affected model servers. Inference on those servers will be unavailable during startup.'}
           </p>
           <form method="dialog" className="mt-5 flex flex-wrap justify-end gap-2">
             <button autoFocus className="rounded-lg bg-white/10 px-4 py-2 text-sm">Cancel</button>
@@ -667,14 +761,17 @@ export default function App() {
               type="button"
               disabled={clusterStatus?.switching}
               onClick={() => {
-                const { mode, opts } = clusterConfirmation;
+                const { mode, opts, action } = clusterConfirmation;
                 clusterDialogRef.current?.close();
                 setClusterConfirmation(null);
-                void handleSwitchCluster(mode, opts);
+                if (action === 'backend') void restartBackend();
+                else void handleSwitchCluster(mode, opts);
               }}
               className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50"
             >
-              {clusterConfirmation.action === 'reload' ? 'Reload Pool' : clusterConfirmation.modelLabel ? 'Load Model' : 'Switch Mode'}
+              {clusterConfirmation.action === 'backend' ? 'Restart Backend'
+                : clusterConfirmation.action === 'reload' ? 'Reload Pool'
+                : clusterConfirmation.modelLabel ? 'Load Model' : 'Switch Mode'}
             </button>
           </form>
         </dialog>

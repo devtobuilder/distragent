@@ -38,3 +38,11 @@
 .prose-owui table { width: 100%; border-collapse: collapse; margin: 0.75rem 0; font-size: 0.875rem; }
 .prose-owui th, .prose-owui td { border: 1px solid rgba(255,255,255,0.1); padding: 0.45rem 0.7rem; text-align: left; }
 .prose-owui th { background: rgba(255,255,255,0.05); font-weight: 600; }
+@keyframes dictation-word-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-word { animation: dictation-word-in 180ms ease-out var(--dictation-word-delay, 0ms) both; }
+}

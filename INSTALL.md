@@ -22,6 +22,10 @@ One endpoint is sufficient for chat. Independent swarm assignments require multi
 
 Run `npm run desktop` after building. To build the Windows x64 shell, run `npm run build:exe`. The shell requires Node.js and a source installation for its backend. Keep the generated executable in its release folder under the checkout or set `DISTRAGENT_ROOT` to the checkout.
 
+To restart from the app, open **Cluster & Agents → Restart Backend** and confirm. This also works from an authenticated remote session while the Windows host and remote tunnel are reachable. Distragent checks for active work, leaves the model servers running, and reconnects the page.
+
+For a frontend update on an older backend that does not yet have this button's API, double-click `Restart-Distragent.cmd` once in the checkout and refresh the app.
+
 ## Verify the build
 
 ```sh

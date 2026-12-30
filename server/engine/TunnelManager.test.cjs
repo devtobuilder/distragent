@@ -34,12 +34,15 @@ test('TunnelManager starts quick tunnel, parses trycloudflare URL, broadcasts SS
     const events = [];
     const child = makeFakeChild();
     let killed = false;
+    let confirmReachable;
+    const reachable = new Promise(resolve => { confirmReachable = resolve; });
     const mgr = createTunnelManager({
       port: 18000,
       dataFile: path.join(tmp, 'tunnel.json'),
       broadcast: (ev, data) => events.push({ ev, data }),
       isAuthInitialized: () => true,
       findBinary: () => 'C:\\fake\\cloudflared.exe',
+      probePublicOrigin: () => reachable,
       spawnProc: () => {
         setTimeout(() => {
           child.stderr.emit('data', Buffer.from('2026-12-27 INF |  https://cool-demo-test.trycloudflare.com  |\n'));
@@ -52,7 +55,12 @@ test('TunnelManager starts quick tunnel, parses trycloudflare URL, broadcasts SS
       },
     });
 
-    const started = await mgr.start({ mode: 'quick' });
+    const starting = mgr.start({ mode: 'quick' });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(mgr.getStatus().running, false);
+    assert.equal(mgr.getStatus().url, null);
+    confirmReachable(true);
+    const started = await starting;
     assert.equal(started.running, true);
     assert.equal(started.status, 'running');
     assert.equal(started.url, 'https://cool-demo-test.trycloudflare.com');

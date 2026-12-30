@@ -11,6 +11,7 @@
 
 const fs = require('node:fs');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -58,15 +59,34 @@ const POOL_MODELS = [
   },
   {
     id: 'gemma4-26b-a4b-q4',
-    label: 'Gemma 4 26B-A4B MoE (UD-Q4_K_XL · 15.8 GB)',
+    label: 'Gemma 4 26B-A4B MoE + Vision (UD-Q4_K_XL · 15.8 GB)',
     file: 'gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf',
+    projector: 'gemma-4-26B-A4B-it-mmproj-F16.gguf',
+    projectorBytes: 1193058784,
     minPool: 'pool3',
     isDeltaNet: false,
     sizeGb: 15.84,
-    notes: 'Fast 4B-active Gemma 4 MoE for 26 GB 3-Pool',
+    notes: 'Default for 26 GB 3-Pool — fast 4B-active MoE + native Vision (--mmproj)',
     hfUrl: 'https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf',
   },
 ];
+
+function projectorArgs(model, workDir) {
+  if (!model.projector) return [];
+  const file = path.join(workDir, model.projector);
+  const stat = fs.statSync(file, { throwIfNoEntry:false });
+  if (!stat?.isFile() || stat.size !== model.projectorBytes) return [];
+  // Leave the coordinator GPU's remaining VRAM available for KV and inference.
+  return ['--mmproj', file, '--no-mmproj-offload'];
+}
+
+function poolMicroBatch(model, preset, requested, visionEnabled) {
+  // llama.cpp caps non-causal image attention to one microbatch. Gemma 4
+  // needs at least 70 image tokens, and 280 leaves room for wide screenshots.
+  const fallback = model.isDeltaNet ? preset.microBatch : Math.max(32, preset.microBatch);
+  const size = Number(requested) > 0 ? Number(requested) : fallback;
+  return visionEnabled ? Math.max(280, size) : size;
+}
 
 function probeTcp(host, port, timeoutMs = 1200) {
   return new Promise((resolve) => {
@@ -98,23 +118,29 @@ function runExec(cmd, args, { timeoutMs = 30000, cwd = undefined, env = undefine
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timer = null;
     const child = spawn(cmd, args, {
       cwd,
       env: env || process.env,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const timer = timeoutMs > 0
-      ? setTimeout(() => {
+    const resetTimer = () => {
+      if (settled) return;
+      if (timer) clearTimeout(timer);
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
           if (settled) return;
           settled = true;
           try { child.kill('SIGKILL'); } catch {}
-          resolve({ ok: false, code: -1, stdout, stderr: stderr + '\nTimed out', timedOut: true });
-        }, timeoutMs)
-      : null;
+          resolve({ ok: false, code: -1, stdout, stderr: stderr + '\nTimed out (no output)', timedOut: true });
+        }, timeoutMs);
+      }
+    };
+    resetTimer();
 
-    child.stdout?.on('data', (d) => { stdout += d.toString('utf8'); });
-    child.stderr?.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.stdout?.on('data', (d) => { resetTimer(); stdout += d.toString('utf8'); });
+    child.stderr?.on('data', (d) => { resetTimer(); stderr += d.toString('utf8'); });
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -160,7 +186,9 @@ function createClusterManager({
   broadcast = () => {},
   onModeChanged = () => {},
   laptopAddress = '192.168.137.59',
+  laptopMac = '',
   laptopLogin = 'ainode2',
+  onLaptopAddress = () => {},
   execPs = runPs,
   execCmd = runExec,
   httpFetch = fetchJsonWithTimeout,
@@ -188,10 +216,12 @@ function createClusterManager({
     vram: { main: null, dell: null },
     speed: null, // { promptTokPerSec, genTokPerSec, endpoint, testedAt }
     transport: null, // 'direct_tcp' | 'hybrid_tcp' | 'ssh_aesni' | null
+    routes: null,
     profile: 'fast', // 'fast' | 'max_ctx' | 'exp_ub16'
     activeModelId: null,
     download: null, // { modelId, label, pct, downloadedGb, totalGb, active, error }
     network: {
+      devices: { main:true, dell:false, laptop:false },
       mainDirectIpConfigured: false,
       dellDirectReachable: false,
       dellDirectEndpoint: `${DELL_DIRECT_IP}:${DELL_RPC_PORT}`,
@@ -246,7 +276,11 @@ function createClusterManager({
       ...state,
       vram: { ...state.vram },
       speed: state.speed ? { ...state.speed } : null,
-      network: { ...state.network },
+      network: {
+        ...state.network,
+        ...(state.routes?.dell === 'direct' ? { dellDirectReachable:true } : {}),
+        ...(state.routes?.laptop === 'direct' ? { laptopDirectReachable:true } : {}),
+      },
       download: state.download ? { ...state.download } : null,
       models: listPoolModels(),
       logs: state.logs.slice(-40),
@@ -347,24 +381,32 @@ function createClusterManager({
         ],
         { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
       );
-      const timer = setTimeout(() => {
+      let timer = null;
+      const resetTimer = () => {
         if (settled) return;
-        settled = true;
-        try { child.kill('SIGKILL'); } catch {}
-        resolve({ ok: false, code: -1, stdout, stderr: stderr + '\nTimed out' });
-      }, timeoutMs);
-      child.stdout?.on('data', (d) => { stdout += d.toString('utf8'); });
-      child.stderr?.on('data', (d) => { stderr += d.toString('utf8'); });
+        if (timer) clearTimeout(timer);
+        if (timeoutMs > 0) {
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { child.kill('SIGKILL'); } catch {}
+            resolve({ ok: false, code: -1, stdout, stderr: stderr + '\nTimed out (no output)' });
+          }, timeoutMs);
+        }
+      };
+      resetTimer();
+      child.stdout?.on('data', (d) => { resetTimer(); stdout += d.toString('utf8'); });
+      child.stderr?.on('data', (d) => { resetTimer(); stderr += d.toString('utf8'); });
       child.on('error', (err) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         resolve({ ok: false, code: -1, stdout, stderr: err.message });
       });
       child.on('close', (code) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         resolve({ ok: code === 0, code: code ?? 0, stdout, stderr });
       });
       try {
@@ -372,6 +414,59 @@ function createClusterManager({
         child.stdin.end();
       } catch {}
     });
+  }
+
+  async function resolveLaptopLease() {
+    if (!/^(?:[a-f0-9]{2}-){5}[a-f0-9]{2}$/i.test(laptopMac)) return;
+    const lease = await execPs(
+      'Get-NetNeighbor -AddressFamily IPv4 -LinkLayerAddress "' + laptopMac + '" -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like "192.168.137.*" -and $_.State -in "Permanent","Reachable","Stale","Delay","Probe" } | Select-Object -ExpandProperty IPAddress',
+      {timeoutMs:5000});
+    for (const ip of String(lease.stdout || '').trim().split(/\s+/).slice(0,5)) {
+      if (!/^192\.168\.137\.\d{1,3}$/.test(ip) || ip === laptopAddress) continue;
+      if (!await pinnedLogin(laptopLogin+'@'+ip,'laptop')) continue;
+      laptopAddress = ip;
+      state.network.laptopDirectEndpoint = ip + ':' + DELL_RPC_PORT;
+      state.network.laptopUfwHint = 'sudo ufw allow in on wlp2s0 from 192.168.137.1 to '+ip+' port '+DELL_RPC_PORT+' proto tcp';
+      try { onLaptopAddress(ip); } catch {}
+      return true;
+    }
+  }
+
+  async function pinnedLogin(target, id) {
+    const check = await execCmd('ssh', ['-i',sshKey,'-o','UserKnownHostsFile='+knownHosts,
+      '-o','HostKeyAlias=workbench-'+id,'-o','StrictHostKeyChecking=yes','-o','BatchMode=yes',
+      '-o','ConnectTimeout=4',target,'true'], {timeoutMs:6000});
+    return Boolean(check.ok);
+  }
+
+  let pendingDiscovery;
+  let dellTarget;
+  function refreshDevices() {
+    if (pendingDiscovery) return pendingDiscovery;
+    if (state.switching) return Promise.resolve();
+    pendingDiscovery = (async () => {
+      const previous = state.network.devices;
+      async function reachable(id, target) {
+        if (!await tcpProbe(target.split('@')[1],22,1400)) return false;
+        return previous[id] || pinnedLogin(target,id);
+      }
+      const [dell,laptop] = await Promise.all([
+        (async () => {
+          dellTarget ||= await getDellSshTarget();
+          if (await reachable('dell',dellTarget)) return true;
+          dellTarget = null;
+          return false;
+        })().catch(()=>false),
+        (async () => {
+          if (await reachable('laptop',laptopLogin+'@'+laptopAddress)) return true;
+          return Boolean(await resolveLaptopLease());
+        })().catch(()=>false),
+      ]);
+      if (state.switching) return;
+      state.network.devices = { main:true, dell, laptop };
+      if (previous.dell !== dell || previous.laptop !== laptop) emit();
+    })().finally(()=>{pendingDiscovery = null;});
+    return pendingDiscovery;
   }
 
   async function inspectDirectEthernet() {
@@ -382,8 +477,8 @@ function createClusterManager({
     const ips = String(ipRes.stdout || '').trim().split(',').map((s) => s.trim()).filter(Boolean);
     const hasMainIp = ips.includes(MAIN_DIRECT_IP);
     const [dellOpen, lapOpen] = await Promise.all([
-      hasMainIp ? tcpProbe(DELL_DIRECT_IP, DELL_RPC_PORT, 900) : Promise.resolve(false),
-      tcpProbe(laptopAddress, DELL_RPC_PORT, 900),
+      state.routes?.dell === 'direct' || (hasMainIp && tcpProbe(DELL_DIRECT_IP, DELL_RPC_PORT, 900)),
+      state.routes?.laptop === 'direct' || tcpProbe(laptopAddress, DELL_RPC_PORT, 900),
     ]);
     state.network = {
       ...state.network,
@@ -494,9 +589,18 @@ function createClusterManager({
       ]);
       if (state.switching) return state.activeMode;
       const rpc = (processInfo.stdout || '').match(/(?:^|\s)--rpc(?:\s+|=)(?:"([^"]+)"|([^\s"]+))/);
-      const endpoints = (rpc?.[1] || rpc?.[2] || '').split(',').filter(Boolean);
+      const endpoints = (rpc?.[1] || rpc?.[2] || '').split(',').map(s => s.trim()).filter(Boolean);
       if (endpoints.length === 1 || endpoints.length === 2) {
         state.activeMode = endpoints.length === 2 ? 'pool3' : 'pool2';
+        // The healthy listener's RPC endpoints survive a Distragent restart.
+        // A busy RPC server may reject another connection while serving the pool.
+        const route = (direct, port) => endpoints.includes(direct) ? 'direct'
+          : endpoints.includes('127.0.0.1:' + port) ? 'ssh' : null;
+        const dell = route(state.network.dellDirectEndpoint, 15052);
+        const laptop = endpoints.length === 2 ? route(state.network.laptopDirectEndpoint, 25052) : null;
+        state.routes = { dell, laptop };
+        state.transport = !dell || (endpoints.length === 2 && !laptop) ? null
+          : laptop && laptop !== dell ? 'hybrid_tcp' : dell === 'direct' ? 'direct_tcp' : 'ssh_aesni';
       } else if (state.activeMode !== 'pool2' && state.activeMode !== 'pool3') {
         state.activeMode = 'unknown';
       }
@@ -509,6 +613,9 @@ function createClusterManager({
       state.activeMode = 'daily';
     } else {
       state.activeMode = 'offline';
+    }
+    if (!['pool2','pool3'].includes(state.activeMode)) {
+      state.routes = state.transport = state.activeModelId = null;
     }
     return state.activeMode;
   }
@@ -762,9 +869,13 @@ function createClusterManager({
   }
 
   async function startPooledMode(threeNode, { profile = 'fast', modelId = '', microBatch, ctxSize, reasoningBudget = 4096 } = {}) {
-    const defaultModelId = threeNode ? 'qwen3.8-27b-q4' : 'qwen3.8-27b-q3';
+    if (threeNode) await resolveLaptopLease();
+    const visionPoolModel = POOL_MODELS.find((m) => m.id === 'gemma4-26b-a4b-q4');
+    const hasVisionPoolModel = Boolean(visionPoolModel && fs.existsSync(path.join(workDir, visionPoolModel.file)));
+    const defaultModelId = threeNode ? (hasVisionPoolModel ? 'gemma4-26b-a4b-q4' : 'qwen3.8-27b-q4') : 'qwen3.8-27b-q3';
     const selectedModel = POOL_MODELS.find((m) => m.id === (modelId || defaultModelId)) || POOL_MODELS.find((m) => m.id === defaultModelId);
     const modelFile = path.join(workDir, selectedModel.file);
+    const visionArgs = projectorArgs(selectedModel, workDir);
     if (!fs.existsSync(modelFile)) {
       throw new Error(`Model "${selectedModel.label}" is not downloaded yet (${selectedModel.file}). Click Download first in Cluster & Agents.`);
     }
@@ -772,8 +883,7 @@ function createClusterManager({
     const preset = POOL_PROFILES[profile] || POOL_PROFILES.fast;
     const effectiveCtx = Number(ctxSize) > 0 ? Number(ctxSize) : preset.ctxSize;
     // Pure Attention models (e.g. Gemma 4) support larger RPC ubatch cleanly; DeltaNet hybrid (Qwen3.8) stays safe at ubatch 8
-    const defaultUbatch = selectedModel.isDeltaNet ? preset.microBatch : Math.max(32, preset.microBatch);
-    const effectiveUbatch = Number(microBatch) > 0 ? Number(microBatch) : defaultUbatch;
+    const effectiveUbatch = poolMicroBatch(selectedModel, preset, microBatch, visionArgs.length > 0);
     state.profile = preset.id;
     state.activeModelId = selectedModel.id;
 
@@ -956,13 +1066,19 @@ function createClusterManager({
     );
 
     const rpcEndpoints = threeNode ? `${dellEndpoint},${laptopEndpoint}` : dellEndpoint;
-    const tensorSplit = threeNode ? '35,27,38' : preset.tensorSplit2;
+    // RPC devices precede CUDA0 in llama.cpp --tensor-split: Dell, Laptop, Main.
+    // 35,35,30 balances both 8GB RTX 2070s evenly and frees ~1.5GB on Main (which also holds token_embd/output + Windows GUI).
+    const tensorSplit = threeNode ? '35,35,30' : preset.tensorSplit2;
+    // Use sharper q8_0 KV cache on 26GB 3-GPU pool at <=40K ctx; keep q4_0 for 18GB 2-GPU pool or 65K ctx headroom.
+    const kvCacheType = threeNode && effectiveCtx <= 40960 ? 'q8_0' : 'q4_0';
     const serverArgs = [
       '--model', modelFile, '--alias', 'workbench-pooled',
+      ...visionArgs,
       '--host', '127.0.0.1', '--port', '18083', '--ctx-size', String(effectiveCtx), '--parallel', '1',
       '--n-gpu-layers', 'all', '--fit', 'off', '--flash-attn', 'on', '--slots',
-      '--cache-type-k', 'q4_0', '--cache-type-v', 'q4_0', '--jinja',
+      '--cache-type-k', kvCacheType, '--cache-type-v', kvCacheType, '--jinja',
       '--batch-size', '512', '--ubatch-size', String(effectiveUbatch), '--cache-ram', '2048',
+      '--threads', String(Math.max(4, Math.floor((os.cpus()?.length || 8) / 2) - 2)),
       '--ctx-checkpoints', '4', '--override-tensor', '^token_embd\\.weight$=CUDA0,^output\\.weight$=CUDA0',
       '--reasoning-budget', String(reasoningBudget), '--repeat-penalty', '1.05',
       '--cors-origins', 'localhost', '--log-verbosity', '2',
@@ -984,6 +1100,9 @@ function createClusterManager({
         stdio: ['ignore', outFd, errFd],
       });
       coordPid = child.pid || 0;
+      if (coordPid) {
+        try { os.setPriority(coordPid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {}
+      }
       child.unref();
     } finally {
       try { fs.closeSync(outFd); } catch {}
@@ -1018,7 +1137,7 @@ function createClusterManager({
           if (modelPct !== lastPct) {
             lastPct = modelPct;
             state.progress = Math.round(46 + frac * 44); // 46% -> 90%
-            state.message = `Loading Qwen3.8-27B across Main + Dell (${modelPct}%)…`;
+            state.message = `Loading ${selectedModel.label} across ${threeNode ? 3 : 2} GPUs (${modelPct}%)…`;
             emit();
           }
         }
@@ -1036,6 +1155,13 @@ function createClusterManager({
       throw new Error('Timed out waiting for 27B Pool (:18083) to finish loading.');
     }
 
+    if (visionArgs.length) {
+      const props = await httpFetch('http://127.0.0.1:18083/props', {}, 5000);
+      if (props.json?.modalities?.vision !== true) {
+        throw new Error('The pool loaded but did not enable the selected image projector.');
+      }
+      log('Pool vision enabled with the local CPU image projector.');
+    }
     // 7. Verify Main + Dell VRAM split & run live speed check
     setStage('verifying', 92, 'Verifying Main + Dell VRAM split & running live token-speed check…');
     const vram = await queryVram(dellAddr);
@@ -1058,7 +1184,7 @@ function createClusterManager({
     }
 
     state.activeMode = threeNode ? 'pool3' : 'pool2';
-    setStage('ready', 100, `27B Pool is ONLINE${speedText}`, { error: null });
+    setStage('ready', 100, `${selectedModel.label} is online${visionArgs.length ? ' with vision' : ''}${speedText}`, { error: null });
   }
 
   async function startDailyMode() {
@@ -1108,6 +1234,7 @@ function createClusterManager({
     }
 
     state.switching = true;
+    state.routes = state.transport = null;
     state.targetMode = mode;
     state.error = null;
     state.speed = null;
@@ -1182,11 +1309,13 @@ function createClusterManager({
   }
 
   // Initial passive detection on boot
-  void detectActiveMode().catch(() => {});
-  void inspectDirectEthernet().catch(() => {});
+  void refreshDevices().then(detectActiveMode).then(() => {
+    if (!state.switching) return inspectDirectEthernet();
+  }).catch(() => {});
 
   return {
     getStatus,
+    refreshDevices,
     detectActiveMode,
     inspectDirectEthernet,
     configureDirectEthernet,
@@ -1202,4 +1331,4 @@ function createClusterManager({
   };
 }
 
-module.exports = { createClusterManager, VALID_MODES, POOL_PROFILES, POOL_MODELS };
+module.exports = { createClusterManager, VALID_MODES, POOL_PROFILES, POOL_MODELS, projectorArgs, poolMicroBatch };

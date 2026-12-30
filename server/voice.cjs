@@ -30,7 +30,7 @@ const PIPER_VOICES = [
 let kokoroInstance = null;
 let kokoroLoading = null;
 
-function findFile(dir, targetName) {
+function findFile(dir, targetName, usable = () => true) {
   if (!fs.existsSync(dir)) return null;
   const stack = [dir];
   while (stack.length) {
@@ -38,10 +38,19 @@ function findFile(dir, targetName) {
     for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
       const full = path.join(cur, e.name);
       if (e.isDirectory()) stack.push(full);
-      else if (e.name.toLowerCase() === targetName.toLowerCase()) return full;
+      else if (e.name.toLowerCase() === targetName.toLowerCase() && usable(full)) return full;
     }
   }
   return null;
+}
+
+function piperModel(file) {
+  return findFile(PIPER_DIR, file, model => {
+    try {
+      const config = JSON.parse(fs.readFileSync(model + '.json', 'utf8'));
+      return !!(config.audio?.sample_rate && config.phoneme_id_map);
+    } catch { return false; }
+  });
 }
 
 function hasKokoroPkg() {
@@ -97,7 +106,7 @@ async function getVoiceStatus() {
   const whisperModel = findFile(WHISPER_DIR, 'ggml-base.en.bin');
   const piperBin = findFile(PIPER_DIR, 'piper.exe');
   const kokoroReady = hasKokoroPkg();
-  const piperList = piperBin ? PIPER_VOICES.filter(v => !!findFile(PIPER_DIR, v.file)) : [];
+  const piperList = piperBin ? PIPER_VOICES.filter(v => piperModel(v.file)) : [];
   const voices = [
     ...((remote || kokoroReady) ? KOKORO_VOICES : []),
     ...piperList.map(({ id, engine, label }) => ({ id, engine, label })),
@@ -126,33 +135,57 @@ function cleanForSpeech(raw) {
     .slice(0, 1400);
 }
 
-async function transcribeWavBuffer(wavBuffer) {
+let retryPreviewAt = 0;
+const previewService = require('./engine/DictationPreview.cjs');
+function warmDictation() {
+  return previewService.warm(findFile(WHISPER_DIR,'whisper-server.exe'),findFile(WHISPER_DIR,'ggml-base.en.bin'));
+}
+async function transcribeWavBuffer(wavBuffer, { preview = false } = {}) {
+  // The browser sends 16 kHz mono PCM. Only shorten the encoder window
+  // for provisional text; the final recording always gets the full decoder.
+  const whisperBin = findFile(WHISPER_DIR, 'whisper-cli.exe') || findFile(WHISPER_DIR, 'main.exe');
+  const whisperModel = findFile(WHISPER_DIR, 'ggml-base.en.bin');
+  const cpuReady = !!(whisperBin && whisperModel);
+  const fastPreview = preview && wavBuffer.length <= 44 + 6 * 32000;
   // 1. Try Laptop RTX 2070 Max-Q CUDA Whisper server first (~50-100ms, 0% Main CPU)
-  try {
+  if (!cpuReady || Date.now() >= retryPreviewAt) try {
     const t0 = Date.now();
     const res = await fetch(`${REMOTE_VOICE_URL}/stt`, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
       body: wavBuffer,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(cpuReady ? (preview ? 450 : 1800) : 15000),
     });
     if (res.ok) {
       const d = await res.json();
+      retryPreviewAt = 0;
       return { text: (d.text || '').trim(), ms: d.ms ?? (Date.now() - t0), device: d.device || 'laptop-cuda' };
     }
   } catch {}
 
+  if (fastPreview && cpuReady) {
+    const t0 = Date.now();
+    retryPreviewAt = Math.max(retryPreviewAt, t0 + 10000);
+    try {
+      const text = await previewService.transcribe(findFile(WHISPER_DIR,'whisper-server.exe'),whisperModel,wavBuffer);
+      if (text !== null) return {text,ms:Date.now()-t0,device:'main-cpu-preview'};
+    } catch { /* Fall through to the standalone binary. */ }
+  }
   // 2. Local Main CPU whisper.cpp fallback
   return new Promise((resolve, reject) => {
-    const whisperBin = findFile(WHISPER_DIR, 'whisper-cli.exe') || findFile(WHISPER_DIR, 'main.exe');
-    const whisperModel = findFile(WHISPER_DIR, 'ggml-base.en.bin');
     if (!whisperBin || !whisperModel) {
       return reject(new Error('Voice STT offline (Laptop GPU :18085 and local Whisper unavailable).'));
     }
+    if (Date.now() >= retryPreviewAt) retryPreviewAt = Date.now() + 10000;
     const tmpWav = path.join(os.tmpdir(), `distragent_stt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`);
     fs.writeFileSync(tmpWav, wavBuffer);
     const t0 = Date.now();
-    const proc = spawn(whisperBin, ['-m', whisperModel, '-f', tmpWav, '-nt', '-np', '-t', '8', '-l', 'en'], { cwd: path.dirname(whisperBin), windowsHide: true });
+    const args = ['-m', whisperModel, '-f', tmpWav, '-nt', '-np', '-t', '8', '-l', 'en'];
+    if (fastPreview) {
+      const seconds = wavBuffer.length / 32000;
+      args.push('-ac', String(seconds <= 3 ? 256 : 512), '-bo', '1', '-bs', '1', '-nf');
+    }
+    const proc = spawn(whisperBin, args, { cwd: path.dirname(whisperBin), windowsHide: true, timeout: fastPreview ? 2000 : 30000 });
     let stdout = '', stderr = '';
     proc.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     proc.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
@@ -171,7 +204,7 @@ function synthesizePiper(spoken, voiceId) {
     const piperBin = findFile(PIPER_DIR, 'piper.exe');
     if (!piperBin) return reject(new Error('Piper TTS binary not found.'));
     const chosen = PIPER_VOICES.find(v => v.id === voiceId) || PIPER_VOICES[0];
-    const modelPath = findFile(PIPER_DIR, chosen.file) || findFile(PIPER_DIR, PIPER_VOICES[0].file);
+    const modelPath = piperModel(chosen.file);
     if (!modelPath) return reject(new Error(`Piper voice model not found: ${chosen.file}`));
     const tmpOut = path.join(os.tmpdir(), `distragent_tts_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`);
     const t0 = Date.now();
@@ -233,4 +266,4 @@ async function synthesizeSpeech(text, voiceId = 'af_heart', speed = 1.0) {
   return await synthesizePiper(spoken, voiceId);
 }
 
-module.exports = { getVoiceStatus, transcribeWavBuffer, synthesizeSpeech, cleanForSpeech };
+module.exports = { getVoiceStatus, transcribeWavBuffer, synthesizeSpeech, cleanForSpeech, warmDictation };

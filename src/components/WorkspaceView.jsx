@@ -1,10 +1,40 @@
 import React, { useState, useEffect } from 'react';
+import QRCode from 'qrcode';
 import {
   FolderGit2, RotateCcw, ShieldCheck, Globe, LogOut, RefreshCw,
   BookOpen, Wrench, Plus, X, CheckCircle2, Sparkles,
   Play, Square, Copy, Check, ExternalLink, Loader2, AlertCircle,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
+
+function liveTunnelUrl(status) {
+  const raw = status?.running && (status.url || status.customHostname);
+  if (!raw) return '';
+  try {
+    const url = new URL(raw.includes('://') ? raw : `https://${raw}`);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function TunnelQr({ url }) {
+  const modules = React.useMemo(() => QRCode.create(url, { errorCorrectionLevel: 'M' }).modules, [url]);
+  const size = modules.size + 8;
+  const darkModules = [];
+  for (let row = 0; row < modules.size; row++) {
+    for (let col = 0; col < modules.size; col++) {
+      if (modules.get(row, col)) darkModules.push(`M${col + 4} ${row + 4}h1v1h-1z`);
+    }
+  }
+  return (
+    <svg role="img" aria-label="Scan to open Distragent" viewBox={`0 0 ${size} ${size}`}
+      shapeRendering="crispEdges" className="h-36 w-36 shrink-0 rounded-lg">
+      <rect width={size} height={size} fill="white" />
+      <path d={darkModules.join('')} fill="black" />
+    </svg>
+  );
+}
 
 export default function WorkspaceView({
   cwd,
@@ -35,6 +65,7 @@ export default function WorkspaceView({
   const [tunnelErr, setTunnelErr] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [showTunnelLogs, setShowTunnelLogs] = useState(false);
+  const tunnelUrl = liveTunnelUrl(tunnelStatus);
 
   useEffect(() => {
     if (tunnelStatus?.customHostname && !cfHost) setCfHost(tunnelStatus.customHostname);
@@ -72,12 +103,15 @@ export default function WorkspaceView({
     }
   }
 
-  function handleCopyTunnelUrl() {
-    const u = tunnelStatus?.url || tunnelStatus?.customHostname;
-    if (!u) return;
-    navigator.clipboard.writeText(u);
-    setCopiedUrl(true);
-    setTimeout(() => setCopiedUrl(false), 1800);
+  async function handleCopyTunnelUrl() {
+    if (!tunnelUrl) return;
+    try {
+      await navigator.clipboard.writeText(tunnelUrl);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 1800);
+    } catch {
+      setTunnelErr('Could not copy the tunnel link. You can select the address and copy it manually.');
+    }
   }
 
   async function loadAll() {
@@ -362,19 +396,21 @@ export default function WorkspaceView({
             )}
 
             {/* Live Hosted URL Display */}
-            {(tunnelStatus?.url || (tunnelStatus?.running && tunnelStatus?.customHostname)) && (
-              <div className="rounded-xl bg-emerald-950/30 border border-emerald-500/30 p-3 space-y-2">
+            {tunnelUrl && (
+              <div className="flex flex-wrap items-center gap-4 rounded-xl border border-emerald-500/30 bg-emerald-950/30 p-3">
+                <TunnelQr url={tunnelUrl} />
+                <div className="min-w-0 flex-1 space-y-2">
                 <div className="text-[10.5px] font-semibold uppercase tracking-wide text-emerald-300">
-                  Currently Hosted At
+                  Scan with your phone
                 </div>
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <a
-                    href={tunnelStatus.url || tunnelStatus.customHostname}
+                    href={tunnelUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="font-mono text-xs text-white hover:text-emerald-200 underline truncate"
+                    className="break-all font-mono text-xs text-white underline hover:text-emerald-200"
                   >
-                    {tunnelStatus.url || tunnelStatus.customHostname}
+                    {tunnelUrl}
                   </a>
                   <div className="flex items-center gap-1 shrink-0">
                     <button
@@ -386,7 +422,7 @@ export default function WorkspaceView({
                       {copiedUrl ? 'Copied' : 'Copy'}
                     </button>
                     <a
-                      href={tunnelStatus.url || tunnelStatus.customHostname}
+                      href={tunnelUrl}
                       target="_blank"
                       rel="noreferrer"
                       className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white"
@@ -395,6 +431,7 @@ export default function WorkspaceView({
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>
+                </div>
                 </div>
               </div>
             )}

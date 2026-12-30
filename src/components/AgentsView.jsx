@@ -1,3 +1,4 @@
+import { clusterProgressLabel } from '../lib/clusterProgress';
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   Cpu, Eye, Copy, Check, Activity, Zap, Radio, Brain,
@@ -30,8 +31,8 @@ const CLUSTER_MODES = [
   },
   {
     id: 'pool3',
-    label: '27B Pool (3-GPU · 26GB)',
-    sub: 'All 3 GPUs pooled (Q4_K_M · best when Laptop is on Ethernet)',
+    label: '26B–31B Pool (3-GPU · 26GB)',
+    sub: 'All 3 GPUs pooled (balanced 35/35/30 · q8_0 KV · Gemma 4 26B-A4B + Vision default)',
     badge: null,
   },
 ];
@@ -41,6 +42,7 @@ export default function AgentsView({
   cards,
   clusterStatus,
   onRefreshNodes,
+  onRestartBackend,
   onReconnectNode,
   onSwitchCluster,
   onDownloadModel,
@@ -97,13 +99,20 @@ export default function AgentsView({
   const poolAgent = agents.find(a => a.id === 'pool');
   const poolOnline = !clusterStatus?.switching && poolAgent && poolAgent.status !== 'offline';
   const poolMode = clusterStatus?.activeMode;
+  const showNetworkSetup = Boolean(poolOnline && onOptimizeNetwork && clusterStatus?.network &&
+    ((clusterStatus.routes?.dell === 'ssh' && !clusterStatus.network.dellDirectReachable) ||
+     (poolMode === 'pool3' && clusterStatus.routes?.laptop === 'ssh' && !clusterStatus.network.laptopDirectReachable)));
+  useEffect(() => {
+    if (!showNetworkSetup) { setShowTcpSetup(false); setUbuntuPw(''); }
+  }, [showNetworkSetup]);
   const loadedModelId = poolOnline ? clusterStatus?.activeModelId : null;
   const memberIds = poolOnline && poolMode === 'pool3' ? ['main', 'dell', 'laptop']
     : poolOnline && poolMode === 'pool2' ? ['main', 'dell'] : [];
   const physicalNodes = agents.filter(a => a.id !== 'pool');
-  const onlineNodes = physicalNodes.filter(a => memberIds.includes(a.id) || a.status !== 'offline');
+  const onlineNodes = physicalNodes.filter(a => memberIds.includes(a.id) || clusterStatus?.network?.devices?.[a.id] || a.status !== 'offline');
   const offlineNodes = physicalNodes.filter(a => !onlineNodes.includes(a));
   const slotColors = {
+    connected: 'text-sky-300',
     pooled: 'text-emerald-300',
     idle: 'text-sky-300',
     busy: 'text-amber-300',
@@ -141,6 +150,16 @@ export default function AgentsView({
             </p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
+            {onRestartBackend && (
+              <button
+                type="button"
+                onClick={onRestartBackend}
+                className="flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#171717] px-3 py-2 text-xs text-[#e5e5e5] hover:bg-[#2a2a2a]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Restart Backend
+              </button>
+            )}
             {onRefreshNodes && (
               <button
                 onClick={handleRefreshNodes}
@@ -258,9 +277,9 @@ export default function AgentsView({
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="text-[#8e8e8e]">Pool Speed Profile:</span>
               {[
-                { id: 'fast', label: 'Fast 40K (ubatch 8 · 57/43)' },
-                { id: 'max_ctx', label: 'Max Context (65K · ubatch 8)' },
-                { id: 'exp_ub16', label: 'Experimental (40K · ubatch 16)' },
+                { id: 'fast', label: 'Fast 40K' },
+                { id: 'max_ctx', label: 'Max Context 65K' },
+                { id: 'exp_ub16', label: 'Experimental 40K' },
               ].map((p) => (
                 <button
                   key={p.id}
@@ -293,9 +312,7 @@ export default function AgentsView({
                     : 'AES-NI SSH Tunnel · SSD Cache ON'}
                 </span>
               )}
-              {onOptimizeNetwork && clusterStatus?.network && clusterStatus.transport !== 'direct_tcp' &&
-                (!clusterStatus.network.dellDirectReachable ||
-                  (poolMode === 'pool3' && !clusterStatus.network.laptopDirectReachable)) && (
+              {showNetworkSetup && (
                 <button
                   type="button"
                   disabled={netBusy || clusterStatus?.switching}
@@ -310,7 +327,7 @@ export default function AgentsView({
           </div>
 
           {/* 1-Click Direct Raw TCP Setup Drawer (Main UAC + Dell & Laptop ufw) */}
-          {showTcpSetup && (
+          {showNetworkSetup && showTcpSetup && (
             <form onSubmit={handleOptimizeNet} className="rounded-xl bg-[#1a2232] border border-sky-500/30 p-3 space-y-2 text-xs">
               <div className="font-semibold text-white">One-Click Direct Raw TCP Setup (No Terminal Needed)</div>
               <p className="text-[11px] text-[#b4b4b4]">
@@ -401,20 +418,6 @@ export default function AgentsView({
             </div>
           )}
 
-          {clusterStatus?.network && !clusterStatus.network.dellDirectReachable && (
-            <div className="rounded-xl bg-[#1e1e1e] border border-white/[0.07] px-3 py-2 text-[11px] text-[#b4b4b4] space-y-1">
-              {!clusterStatus.network.dellDirectReachable && (
-                <div>
-                  <strong className="text-amber-300">Dell Direct TCP:</strong>{' '}
-                  {!clusterStatus.network.mainDirectIpConfigured
-                    ? 'Open Setup Direct Raw TCP above to configure Main. To apply the rule manually on Dell: '
-                    : 'Run once on Dell Ubuntu to bypass SSH: '}
-                  <code className="text-sky-300 select-all">{clusterStatus.network.dellUfwHint}</code>
-                </div>
-              )}
-            </div>
-          )}
-
           {/* Live Switch Progress Bar & Status */}
           {clusterStatus && (clusterStatus.switching || clusterStatus.phase === 'ready' || clusterStatus.phase === 'error' || clusterStatus.phase === 'awaiting_uac') && (
             <div className={`rounded-xl p-3.5 border space-y-2 ${
@@ -445,7 +448,7 @@ export default function AgentsView({
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <span className="tabular-nums text-[11px] text-[#b4b4b4] font-mono">
-                    {clusterStatus.progress || 0}%
+                    {clusterProgressLabel(clusterStatus)}
                   </span>
                   {(clusterStatus.logs?.length || 0) > 0 && (
                     <button
@@ -507,7 +510,8 @@ export default function AgentsView({
           {!nodes.length && <p className="px-2 py-1 text-xs text-[#9b9b9b]">No {label.toLowerCase()}.</p>}
           {nodes.map((a) => {
             const pooled = memberIds.includes(a.id);
-            const slotState = pooled ? 'pooled' : a.status;
+            const connected = !pooled && a.status === 'offline' && clusterStatus?.network?.devices?.[a.id];
+            const slotState = pooled ? 'pooled' : connected ? 'connected' : a.status;
             const latency = pooled ? poolAgent.pingMs : a.pingMs;
             const showVisionNote = pooled && a.id === 'laptop';
             const canReconnect = !pooled && a.status === 'offline' && onReconnectNode;
@@ -531,13 +535,13 @@ export default function AgentsView({
                   <div className="flex justify-between"><span>Hardware</span><span className="text-[#e5e5e5] font-medium">{a.gpu}</span></div>
                   <div className="flex justify-between"><span>Host</span><span className="text-[#e5e5e5]">{a.hostLabel || a.id}</span></div>
                   <div className="flex justify-between"><span>Model Alias</span><span className="font-mono text-[#e5e5e5]">{pooled ? 'workbench-pooled' : a.model}</span></div>
-                  {slotState !== 'offline' && latency != null && (
+                  {!connected && slotState !== 'offline' && latency != null && (
                     <div className="flex justify-between"><span>{pooled ? 'Pool latency (shared)' : 'Latency'}</span><span className="text-[#e5e5e5]">{latency} ms</span></div>
                   )}
                   <div className="flex justify-between">
                     <span>Slot State</span>
                     <span className={slotColors[slotState]}>
-                      {pooled ? 'Online · In pool' : a.slots?.is_processing ? `Decoding (${a.slots.n_decoded || 0} tok)` : a.status}
+                      {pooled ? 'Online · In pool' : connected ? 'Online · Model offline' : a.slots?.is_processing ? `Decoding (${a.slots.n_decoded || 0} tok)` : a.status}
                     </span>
                   </div>
                 </div>
@@ -553,7 +557,11 @@ export default function AgentsView({
                   ))}
                 </div>}
                 {showVisionNote && (
-                  <p className="text-xs text-[#9b9b9b]">Standalone Vision is available in 2-GPU Pool or Daily mode.</p>
+                  <p className="text-xs text-[#9b9b9b]">
+                    {poolAgent?.capabilities?.vision
+                      ? 'Pool Vision is active directly on workbench-pooled.'
+                      : 'Standalone Vision is available in 2-GPU Pool or Daily mode (or switch 3-GPU Pool to Gemma 4 26B-A4B + Vision).'}
+                  </p>
                 )}
                 {canReconnect && (
                   <button

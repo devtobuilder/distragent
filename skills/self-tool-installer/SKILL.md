@@ -6,7 +6,7 @@ tags: [tools, npm, winget, pip, playwright, setup, autonomy]
 
 # Self-Service Tool Installation Playbook
 
-Whenever a task needs a library, test runner, compiler, browser, or CLI binary that is not yet installed, DO NOT give up or ask the user to install it manually — install it yourself using `check_tools` and `install_tool`.
+Whenever a writable task needs a library, test runner, compiler, browser, or CLI binary that is not yet installed, DO NOT give up or ask the user to install it manually — install it yourself using `check_tools` and `install_tool` (unless you are in a read-only/QA role or an isolated lane where `install_tool` is restricted).
 
 ## 1. Always Check First
 Call `check_tools({ names: ["three", "vite", "vitest", "tsc"] })` to see:
